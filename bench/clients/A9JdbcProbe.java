@@ -135,10 +135,10 @@ public final class A9JdbcProbe {
         try (ResultSet rs = md.getTables(null, "demo", "%", new String[] {"TABLE"})) {
             while (rs.next()) tables.add(rs.getString("TABLE_NAME"));
         }
-        // Only the tables `icegres seed` creates: trips_big exists only after
-        // a bench run (bench/scale.sh), so requiring it failed on a fresh stack.
+        // The standard seed creates these two tables. trips_big belongs to
+        // the optional scale benchmark and is not an e2e prerequisite.
         if (tables.contains("trips") && tables.contains("cities")) {
-            pass("getTables(schema=demo) lists trips, cities (" + tables.size() + " tables)");
+            pass("getTables(schema=demo) lists trips and cities (" + tables.size() + " tables)");
         } else {
             fail("getTables(schema=demo) returned " + tables + " (missing trips/cities)", null);
         }
