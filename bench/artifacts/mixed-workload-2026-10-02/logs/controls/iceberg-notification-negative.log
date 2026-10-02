@@ -1,0 +1,36 @@
+   Compiling iceberg v0.9.1 (/tmp/iceberg-notify-red-01a0fc62)
+    Finished `release` profile [optimized] target(s) in 24.08s
+     Running unittests src/lib.rs (target/release/deps/iceberg-fb05e9e83ed8a0c3)
+
+running 3 tests
+test delete_file_index::tests::lost_wakeup_index_publication_before_wait_poll ... FAILED
+test arrow::delete_filter::tests::lost_wakeup_equality_publication_before_wait_poll ... FAILED
+test arrow::delete_filter::tests::lost_wakeup_positional_publication_before_wait_poll ... FAILED
+
+failures:
+
+---- delete_file_index::tests::lost_wakeup_index_publication_before_wait_poll stdout ----
+
+thread 'delete_file_index::tests::lost_wakeup_index_publication_before_wait_poll' (254104153) panicked at src/delete_file_index.rs:261:10:
+index publication notification was lost before waiter polling: Elapsed(())
+
+---- arrow::delete_filter::tests::lost_wakeup_equality_publication_before_wait_poll stdout ----
+
+thread 'arrow::delete_filter::tests::lost_wakeup_equality_publication_before_wait_poll' (254104151) panicked at src/arrow/delete_filter.rs:320:10:
+equality delete notification was lost before waiter polling: Elapsed(())
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- arrow::delete_filter::tests::lost_wakeup_positional_publication_before_wait_poll stdout ----
+
+thread 'arrow::delete_filter::tests::lost_wakeup_positional_publication_before_wait_poll' (254104152) panicked at src/arrow/delete_filter.rs:339:14:
+positional delete notification was lost before waiter polling: Elapsed(())
+
+
+failures:
+    arrow::delete_filter::tests::lost_wakeup_equality_publication_before_wait_poll
+    arrow::delete_filter::tests::lost_wakeup_positional_publication_before_wait_poll
+    delete_file_index::tests::lost_wakeup_index_publication_before_wait_poll
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 1158 filtered out; finished in 0.11s
+
+error: test failed, to rerun pass `--lib`

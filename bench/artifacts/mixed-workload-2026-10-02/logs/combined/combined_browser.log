@@ -1,0 +1,76 @@
+Frozen build: {
+  "recorded_at_utc": "2026-10-02T16:00:36.276882+00:00",
+  "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+  "source_tree": "2af00bc847a1d714897f6f8e8d8d426398ed956a",
+  "tracked_working_tree_clean": true,
+  "untracked_paths": [],
+  "command": "cargo build --release --locked --bins",
+  "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+  "cargo_lock_sha256": "c2001ddca65d63e45bfad511a65c652e3fe636c96bdd65e3960776ef95ced36f",
+  "binaries": {
+    "icegres": {
+      "sha256": "3bd5e2d08b49e8c1dad7aaefdca488f20da1aae71aaf25db39c222d540ded46f",
+      "bytes": 122900464,
+      "version": "icegres 0.1.0 (257faf3c2d8a 2026-10-02)"
+    },
+    "icegresd": {
+      "sha256": "3ee4428931b8b72ed8e1211fb018eb63df1dfba63bef17c848eace5d8819b04a",
+      "bytes": 6542192,
+      "version": "icegresd 0.1.0 (257faf3c2d8a 2026-10-02)"
+    },
+    "icekeeperd": {
+      "sha256": "27d222752e01501b9266846809d893e94b2abd73b3e57656ef50f5ef3957557a",
+      "bytes": 2768528,
+      "version": "icekeeperd 0.1.0 (257faf3c2d8a 2026-10-02)"
+    }
+  }
+}
+
+==> ensuring the demo seed is present
+==> starting flight-serve --grpc-web on :50160 (with resource limits)
+==> npm install (client package + bench harness)
+==> @icegres/flight-web unit + live integration tests
+
+> @icegres/flight-web@0.1.0 test
+> node --test
+
+✔ query returns a typed Arrow table (6.64ms)
+✔ queryBatches surfaces batches progressively (47.827208ms)
+✔ server errors surface as FlightError with grpc code (2.5665ms)
+✔ abort cancels a query (0.290042ms)
+✔ CommandStatementQuery descriptor is byte-exact (0.824083ms)
+✔ FlightInfo ticket extraction skips unknown fields (0.142875ms)
+✔ FlightData decode reads header and 1000-numbered body (0.342833ms)
+✔ IPC chunk framing is 8-byte aligned with continuation marker (0.0935ms)
+✔ Basic credentials are UTF-8 encoded, not Latin-1 (0.152667ms)
+✔ gRPC-web frames reassemble across chunk boundaries (0.607791ms)
+✔ a DoGet body without a trailer frame throws (truncation) (0.35875ms)
+✔ abandoning the stream early cancels the DoGet body (0.424541ms)
+✔ flightDataToIpc with an empty header emits nothing (not EOS) (0.059791ms)
+✔ onTiming fires with latency, bytes, rows on success (27.562792ms)
+ℹ tests 14
+ℹ suites 0
+ℹ pass 14
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 149.490542
+ok  client package tests
+==> bundling the browser pages
+==> starting the bench proxy on :8093
+==> headless Chromium smoke across all four data lanes
+ok  agg/arrow-proxy: 27 rows, 6248 B
+ok  agg/grpcweb-direct: 27 rows, 6248 B
+ok  agg/flight-json: 27 rows, 265 B
+ok  agg/pg-json: 27 rows, 272 B
+ok  agg: all lanes agree on row count
+ok  rows/arrow-proxy: 50 rows, 1112 B
+ok  rows/grpcweb-direct: 50 rows, 1112 B
+ok  rows/flight-json: 50 rows, 328 B
+ok  rows/pg-json: 50 rows, 333 B
+ok  rows: all lanes agree on row count
+
+smoke: all lanes correct
+ok  browser smoke
+---- tests/browser-flight.sh: PASS

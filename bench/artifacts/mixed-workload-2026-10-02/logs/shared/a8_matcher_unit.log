@@ -1,0 +1,8 @@
+test_native_driver_error_requires_code_and_message (test_a8_orm_probe.ExpectedFailureTests.test_native_driver_error_requires_code_and_message) ... ok
+test_psycopg_diagnostics_are_checked (test_a8_orm_probe.ExpectedFailureTests.test_psycopg_diagnostics_are_checked) ... ok
+test_unrelated_exceptions_fail_even_when_step_has_xfail_description (test_a8_orm_probe.ExpectedFailureTests.test_unrelated_exceptions_fail_even_when_step_has_xfail_description) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK

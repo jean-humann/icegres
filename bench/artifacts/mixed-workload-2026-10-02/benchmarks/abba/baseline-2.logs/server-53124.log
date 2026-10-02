@@ -1,0 +1,10 @@
+2026-10-02T16:10:52.457495Z  WARN icegres: authentication is DISABLED — any user/password is accepted; pass --auth-file (env ICEGRES_AUTH_FILE) to require SCRAM-SHA-256 credentials
+2026-10-02T16:10:52.457552Z  INFO icegres: connecting to Iceberg REST catalog catalog_uri=http://127.0.0.1:8181/catalog warehouse=lakehouse s3_endpoint=http://127.0.0.1:9000
+2026-10-02T16:10:52.458914Z  INFO icegres::context: bounded DataFusion memory pool (FairSpillPool) with disk spill enabled memory_pool_mb=1024
+2026-10-02T16:10:52.471951Z  INFO icegres::context: discovered Iceberg namespace schema=mixed_39d6b2e7b5cd tables=accounts, accounts$snapshots, accounts$manifests
+2026-10-02T16:10:52.472592Z  INFO icegres::context: discovered Iceberg namespace schema=demo tables=cities, cities$snapshots, cities$manifests, adbc_ingest, adbc_ingest$snapshots, adbc_ingest$manifests, trips, trips$snapshots, trips$manifests
+2026-10-02T16:10:52.475845Z  INFO icegres: starting pgwire server listen_addr=127.0.0.1:53124
+2026-10-02T16:10:52.475901Z  INFO icegres::ops: listening (custom accept loop) listen_addr=127.0.0.1:53124 tls=false auth=false
+2026-10-02T16:10:52.476091Z  INFO icegres::ops: connection concurrency cap enabled max_connections=512
+2026-10-02T16:11:30.432033Z  INFO icegres::ops: shutdown signal received; draining in-flight connections signal=SIGTERM
+2026-10-02T16:11:30.432093Z  INFO icegres::ops: all connections drained; exiting cleanly

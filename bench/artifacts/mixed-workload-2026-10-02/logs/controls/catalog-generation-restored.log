@@ -1,0 +1,22 @@
+   Compiling icegres v0.1.0 ($WORKTREE/icegres)
+    Finished `release` profile [optimized] target(s) in 1m 19s
+     Running unittests src/main.rs (target/release/deps/icegres-f7dc1dc7557ab949)
+
+running 14 tests
+test cache::drop_tests::catalog_errors_do_not_remove_registered_tables ... ok
+test cache::drop_tests::confirmed_drop_cannot_fall_back_to_a_cached_snapshot ... ok
+test cache::drop_tests::drop_filter_preserves_literal_dollar_and_at_names ... ok
+test cache::drop_tests::pre_drop_catalog_load_cannot_reinstall_a_deleted_snapshot ... ok
+test cache::drop_tests::pinned_rest_404_mapping_removes_only_the_missing_table ... ok
+test cache::drop_tests::registration_generation_fences_delayed_time_travel_absence ... ok
+test cache::drop_tests::registration_generation_fences_delayed_plain_provider ... ok
+test cache::drop_tests::registration_generation_fences_delayed_metadata_absence ... ok
+test cache::drop_tests::successful_explicit_registration_clears_drop_tombstone ... ok
+test cache::drop_tests::missing_provider_rejects_insert_before_and_after_delegate_planning ... ok
+test cache::drop_tests::registration_generation_fences_delayed_time_travel_provider ... ok
+test cache::drop_tests::foreign_same_name_recreation_requires_a_new_schema_provider ... ok
+test cache::drop_tests::external_drop_does_not_poison_unrelated_catalog_queries ... ok
+test txn::tests::pinned_parquet_read_survives_external_drop_and_registration_eviction ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 370 filtered out; finished in 0.03s
+

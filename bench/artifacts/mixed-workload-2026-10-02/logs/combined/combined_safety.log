@@ -1,0 +1,15 @@
+test_authorization_checks_wrappers_and_quoted_tables (__main__.SafetyRegressions.test_authorization_checks_wrappers_and_quoted_tables) ... ok
+test_flight_enforces_primary_key (__main__.SafetyRegressions.test_flight_enforces_primary_key) ... {"time":"2026-10-02T18:03:04.307904+02:00","level":"ERROR","msg":"FlightSQL endpoint DoGet failed","connection_id":"conn-758f6e198e97","statement_id":"stmt-97991addc520","endpointIndex":0,"numEndpoints":1,"ticketBytes":117,"locations":"<empty: using default client connection>","err":"rpc error: code = InvalidArgument desc = 23505: duplicate key value violates unique constraint \"flight_pk_pkey\": key (id) = (1) is not unique","elapsed":"no batches received before failure; elapsed=13.582834ms"}
+ok
+test_lost_commit_response_never_reports_rollback (__main__.SafetyRegressions.test_lost_commit_response_never_reports_rollback) ... ok
+test_oversized_buffer_write_is_not_acknowledged (__main__.SafetyRegressions.test_oversized_buffer_write_is_not_acknowledged) ... ok
+test_pgwire_enforces_primary_key_for_wrapped_writes (__main__.SafetyRegressions.test_pgwire_enforces_primary_key_for_wrapped_writes) ... ok
+test_pgwire_read_only_rejects_writes (__main__.SafetyRegressions.test_pgwire_read_only_rejects_writes) ... ok
+test_readded_field_cannot_inherit_dropped_values (__main__.SafetyRegressions.test_readded_field_cannot_inherit_dropped_values) ... ok
+test_transaction_rejects_schema_change_without_snapshot_change (__main__.SafetyRegressions.test_transaction_rejects_schema_change_without_snapshot_change) ... ok
+test_unknown_volatile_flush_is_quarantined_until_reconciled (__main__.SafetyRegressions.test_unknown_volatile_flush_is_quarantined_until_reconciled) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 3.072s
+
+OK

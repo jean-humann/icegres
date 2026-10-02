@@ -1,0 +1,31 @@
+{
+  "recorded_at_utc": "2026-10-02T15:51:49.046180+00:00",
+  "source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7",
+  "source_tree": "7e12e279888dc0790c0260db99d7a7c7910ef8ee",
+  "tracked_working_tree_clean": true,
+  "untracked_paths": [
+    "docs/mixed-workload-review-2026-10-02.md",
+    "docs/mixed-workload-review-adjudication-2026-10-02.md",
+    "docs/mixed-workload-review-probes.patch"
+  ],
+  "command": "cargo build --release --locked --bins",
+  "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+  "cargo_lock_sha256": "c2001ddca65d63e45bfad511a65c652e3fe636c96bdd65e3960776ef95ced36f",
+  "binaries": {
+    "icegres": {
+      "sha256": "f73d1ec11f533a1901036770b6b1101cf14ef4201167991aa952bc9a5d659888",
+      "bytes": 120565056,
+      "version": "icegres 0.1.0 (714cbb2109bc-dirty 2026-10-02)"
+    },
+    "icegresd": {
+      "sha256": "32ef9933a9066acc44e9341152e58e635d40683948ec4c3ad269ef7ca18b5005",
+      "bytes": 6542160,
+      "version": "icegresd 0.1.0 (714cbb2109bc-dirty 2026-10-02)"
+    },
+    "icekeeperd": {
+      "sha256": "89dfe2033ff6d0007d6807329db975188df4a68361d16c0f9a6434526b2be6cd",
+      "bytes": 2666384,
+      "version": "icekeeperd 0.1.0 (714cbb2109bc-dirty 2026-10-02)"
+    }
+  }
+}

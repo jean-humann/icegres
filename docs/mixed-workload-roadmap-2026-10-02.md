@@ -1,12 +1,12 @@
 # Mixed workload implementation and acceptance roadmap
 
 Reviewed on 2026-10-02. The priority is concurrent transactional updates and
-analytical reads. This document describes the five draft PRs built from the
+analytical reads. This document describes the five PRs built from the
 review, then the work still required for broader production and PostgreSQL
 compatibility claims. It supersedes earlier gap summaries for this stack;
 [limitations.md](limitations.md) remains the detailed operating contract.
-Implementation in a draft PR does not establish merge readiness, a latency SLO,
-or equivalence to Lakebase.
+The implemented changes and validation results do not establish a production
+latency SLO or equivalence to Lakebase.
 
 ## Implemented in the stack
 
@@ -40,8 +40,8 @@ notification races in the pinned Iceberg reader. The Iceberg version stays
 unchanged. Deterministic notification tests establish the race correction;
 they do not establish the cause of every observed query stall. Extended-protocol
 SELECT inside an explicit transaction and server-side cursors remain documented
-unsupported cases. The client gate recognizes only their specific server errors
-as expected failures.
+unsupported cases. The A8 client gate recognizes only their specific server
+errors as expected failures; other client probes have broader matchers.
 
 ## Disposition of the original findings
 
@@ -174,41 +174,74 @@ reviewable contract and its acceptance evidence before being called complete.
    Unsupported operations must return explicit errors without side effects.
    Required jobs must fail missing dependencies. A SQLAlchemy connection or
    reflection fix does not establish full ORM transaction compatibility.
+   The installed ADBC PostgreSQL bulk-ingest attempt stopped at metadata
+   preflight with `Column "trip_id" does not exist in target table "demo" .
+   "adbc_ingest"`. It did not validate COPY rejection. First establish correct
+   column discovery, then require either a specific unsupported-COPY error or
+   correct binary COPY ingestion. Successful Flight ingestion is separate
+   evidence. Install ODBC and .NET clients before claiming those lanes.
    Run foreign-writer, read-only and authorization cases through both SQL
    protocols; add search/vector extensions only against a named application
    requirement and its own compatibility tests.
 
 ## Verification and performance claims
 
-Earlier stack revisions completed 502 release Rust test invocations with live
-prerequisites required and no ignored tests; release clippy passed. The initial
-safety set also passed nine live safety regressions, 71 tail-durability
-assertions and four real-browser lanes. The mixed runner completed a
-100-transaction live fixture with exact final-state verification and no errors;
-a forced whole-run timeout produced a failing artifact. Broad ecosystem testing
-found SQLAlchemy 2.1 reflection failures and external-drop metadata poisoning.
-Their source fixes and focused regressions are now in the stack. Final broad
-client, safety and performance results for the rebased heads are pending. The
-294-assertion diagnostic client run excluded SQLAlchemy A8 and is not a full
-ecosystem gate pass.
+The [durable verification record](../bench/artifacts/mixed-workload-2026-10-02/README.md)
+contains source and binary hashes, exact commands, exit codes, raw logs and
+every final benchmark artifact. The tested first-PR baseline is `714cbb2`; the
+tested combined stack is `257faf3`. The baseline already contains the safety,
+SQLAlchemy, notification-race and catalog-drop fixes.
 
-These are test results, not a capacity or comparative performance claim. PR
-descriptions track integration results and revisions tested; all five PRs are
-drafts at this writing.
+| Completed gate | First-PR baseline | Combined stack |
+| --- | ---: | ---: |
+| Strict-live release Rust test invocations | 477 | 523 |
+| Live safety tests | 9 | 9 |
+| Installed-client end-to-end assertions | 295 | 295 |
+| Tail-durability assertions | Not separately rerun for this frozen baseline | 71 |
+| Browser JavaScript tests and real Chrome lanes | Not separately rerun for this frozen baseline | 14 tests and 4 lanes |
+| Helm assertions | 133 | 184 |
 
-Before merging each rebased head, run formatting, warning-free release clippy,
-release tests with required live services, the safety and ecosystem suites,
-tail durability, browser/Helm checks, supply-chain policy and the history gate.
-Retain commit and binary hashes with logs. Record skipped optional tests
-separately; never count them as exercised integrations.
+Both Rust suites had no failures or ignored tests. Formatting and release builds
+passed. Strict release clippy passed for the baseline and for both managed and
+open-source candidate configurations. The combined Helm gate included strict
+Kubernetes 1.31.0 and 1.34.0 schemas, excluding ServiceMonitor. Baseline
+supply-chain policy and the stack history check passed. These are full-suite
+executions at the two named sources, not at every intermediate PR head.
 
-For performance, use [the mixed runner](../bench/MIXED.md) on otherwise idle,
-identical environments. Repeat interleaved baseline/candidate runs with fixed
-versions, data layout, memory, network distance, durability, constraints and
-transaction semantics. Keep raw samples and report errors, p50/p95/p99,
-throughput, visibility delay, resource use and object-storage cost. Extend the
-fixture to remote storage, larger data and hot-key skew; test buffered backlog
-separately. Its relative regression thresholds are not application SLOs, and
-100 observations give a coarse p99 estimate. More samples and repeated runs are
-needed before attributing differences or making a faster/cheaper-than-Lakebase
-claim.
+The separate secure baseline A8 run passed 14 checks, with zero failures,
+two narrowly matched expected failures and no skips. SQLAlchemy 2.1.2 reflection
+worked through psycopg2 and pg8000; SCRAM over TLS and wrong-password rejection
+passed. An additional certificate `verify-full` assertion passed. Named cursors
+and bound extended-protocol transaction SELECT remain unsupported. Optional
+ODBC/.NET and ADBC PostgreSQL COPY remain unvalidated as described above. The
+earlier 294-assertion run excluded A8 and is not counted as a full gate.
+
+All four final ABBA runs completed 300 transactions with exact final-state
+verification, zero errors and completed cleanup. They used the same fixture
+version 2, 20,000 rows in ten initial files, concurrent point and aggregate reads,
+and separate replica visibility probes. Both configured comparison gates
+passed. [The complete measurement report](../bench/artifacts/mixed-workload-2026-10-02/benchmarks/abba/report.md)
+retains all samples, repeat variation and both paired results.
+
+| Candidate change against the corrected baseline | Pair 1 | Pair 2 |
+| --- | ---: | ---: |
+| Transaction throughput | +15.21% | +15.81% |
+| Transaction p95 | -14.77% | -14.10% |
+| Analytical-read p95 | +3.28% | -0.42% |
+| Sampled compute peak RSS | -4.05% | +1.57% |
+
+Independent recomputation matched the raw counts, p50/p95/p99, maxima and
+throughput. Reader, visibility and memory results varied; there is no consistent
+gain across all metrics. This was a short local synchronous fixture on a shared
+workstation, with primary-key enforcement off and builds stopped during timing.
+The comparison does not isolate PR24, exercise the quorum acceptor path, measure
+buffered outage capacity or benchmark Lakebase. Sampled compute RSS excludes
+storage services and can miss brief peaks. Passing corrected runs does not prove
+the notification race caused the earlier stall.
+
+Keep the same strict gates after source changes or rebases. Extend
+[the mixed runner](../bench/MIXED.md) to remote storage, larger data and hot-key
+skew with fixed versions, durability, constraints and transaction semantics.
+Report request counts, storage cost and sustained backlog alongside latency
+and throughput. Relative regression thresholds are not application SLOs; even
+300 transactions leave p99 dependent on a few observations.

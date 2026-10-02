@@ -1,0 +1,15 @@
+   Compiling iceberg v0.9.1 ($WORKTREE/icegres/vendor/iceberg-0.9.1)
+    Finished `release` profile [optimized] target(s) in 23.92s
+     Running unittests src/lib.rs (target/release/deps/iceberg-fb05e9e83ed8a0c3)
+
+running 7 tests
+test arrow::delete_filter::tests::lost_wakeup_positional_publication_before_wait_poll ... ok
+test delete_file_index::tests::lost_wakeup_index_publication_before_wait_poll ... ok
+test arrow::delete_filter::tests::lost_wakeup_equality_publication_before_wait_poll ... ok
+test delete_file_index::tests::test_delete_file_index_unpartitioned ... ok
+test delete_file_index::tests::test_delete_file_index_partitioned ... ok
+test arrow::delete_filter::tests::test_build_equality_delete_predicate_case_sensitive ... ok
+test arrow::delete_filter::tests::test_delete_file_filter_load_deletes ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 1154 filtered out; finished in 0.01s
+

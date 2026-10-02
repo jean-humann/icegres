@@ -1,0 +1,125 @@
+{
+  "at_unix_seconds": 1790957618.580273,
+  "processes": [
+    {
+      "cpu_percent": 15.6,
+      "name": "Python"
+    },
+    {
+      "cpu_percent": 5.4,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 4.6,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 4.2,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 3.3,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 2.5,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 2.5,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 2.3,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 2.2,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 1.5,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 1.4,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 1.1,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.8,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.7,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.7,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.7,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.4,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.4,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.4,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.4,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.4,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.3,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.3,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.3,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.2,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.2,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.2,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.2,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.2,
+      "name": "other"
+    },
+    {
+      "cpu_percent": 0.2,
+      "name": "other"
+    }
+  ]
+}

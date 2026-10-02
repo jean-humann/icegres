@@ -1,0 +1,57 @@
+Python: 3.14.7 (main, Aug  5 2026, 10:29:49) [Clang 21.0.0 (clang-2100.1.1.101)]
+SQLAlchemy: 2.1.2
+psycopg2-binary: 2.9.13
+pg8000: 1.31.5
+pandas: 3.0.6
+Binary: /tmp/icegres-baseline-fixed-01a0fc62/icegres
+Frozen build manifest: {
+  "recorded_at_utc": "2026-10-02T15:51:49.046180+00:00",
+  "source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7",
+  "source_tree": "7e12e279888dc0790c0260db99d7a7c7910ef8ee",
+  "tracked_working_tree_clean": true,
+  "untracked_paths": [
+    "docs/mixed-workload-review-2026-10-02.md",
+    "docs/mixed-workload-review-adjudication-2026-10-02.md",
+    "docs/mixed-workload-review-probes.patch"
+  ],
+  "command": "cargo build --release --locked --bins",
+  "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+  "cargo_lock_sha256": "c2001ddca65d63e45bfad511a65c652e3fe636c96bdd65e3960776ef95ced36f",
+  "binaries": {
+    "icegres": {
+      "sha256": "f73d1ec11f533a1901036770b6b1101cf14ef4201167991aa952bc9a5d659888",
+      "bytes": 120565056,
+      "version": "icegres 0.1.0 (714cbb2109bc-dirty 2026-10-02)"
+    },
+    "icegresd": {
+      "sha256": "32ef9933a9066acc44e9341152e58e635d40683948ec4c3ad269ef7ca18b5005",
+      "bytes": 6542160,
+      "version": "icegresd 0.1.0 (714cbb2109bc-dirty 2026-10-02)"
+    },
+    "icekeeperd": {
+      "sha256": "89dfe2033ff6d0007d6807329db975188df4a68361d16c0f9a6434526b2be6cd",
+      "bytes": 2666384,
+      "version": "icekeeperd 0.1.0 (714cbb2109bc-dirty 2026-10-02)"
+    }
+  }
+}
+
+PASS psycopg2 connect+query (simple protocol) -- count=524, server_version=16.6-pgwire-0.38.3
+PASS pg8000 connect+query (extended protocol) -- bound-parameter count=20
+PASS psycopg2 connect with SCRAM auth over TLS -- select 1=1, ssl_in_use=True (SCRAM-SHA-256 + TLS)
+PASS wrong password rejected (28P01) -- rejected as expected: connection to server at "127.0.0.1", port 5549 failed: FATAL:  Password authentication failed for user ""
+PASS SQLAlchemy inspect(): schemas+tables -- {'schemas': ['demo', 'mixed_7bbc3ba48d3f'], 'tables': ['adbc_ingest', 'adbc_ingest$manifests', 'adbc_ingest$snapshots', 'cities']}
+PASS SQLAlchemy inspect(): columns+types of demo.trips -- [('trip_id', 'BIGINT'), ('city', 'TEXT'), ('distance_km', 'DOUBLE PRECISION'), ('fare', 'DOUBLE PRECISION'), ('ts', 'TIMESTAMP')]
+PASS reflect demo.trips into a Table object -- demo.trips
+PASS ORM expression: SELECT + filter -- rows(distance_km>10)=189
+PASS ORM expression: aggregate GROUP BY -- [('Amsterdam', 14), ('Barcelona', 11), ('Berlin', 21)]
+PASS pandas read_sql of a join -- shape=(20, 4), first={'city': 'Amsterdam', 'population': 921402, 'trips': 14, 'avg_fare': 20.845000000000002}
+XFAIL psycopg2 server-side (named) cursor -- DECLARE CURSOR/FETCH not implemented by the DataFusion pgwire front-end (architecturally out of scope; use client-side cursors) [FeatureNotSupported: statement is not supported inside a transaction block: this statement type
+]
+PASS prepared-statement reuse (pg8000) -- same prepared stmt, two executions: trip 1 -> Lisbon, trip 2 -> Lisbon
+PASS transaction BEGIN/ROLLBACK via psycopg2 -- insert visible in txn (1), gone after rollback (0)
+PASS transaction BEGIN/COMMIT via psycopg2 (cross-connection) -- committed row visible from a new connection (1), cleaned up
+PASS SQLAlchemy over pg8000, autocommit (reflect+query) -- reflected demo.cities ['city', 'country', 'population'], count=20
+XFAIL pg8000 bound SELECT inside explicit transaction (extended protocol) -- documented limit: extended-protocol SELECT inside an explicit transaction is rejected with 0A000 (transactional SELECT is simple-protocol only; failing query: BEGIN; parameterized SELECT from demo.trips) [DatabaseError: {'S': 'ERROR', 'C': '0A000', 'M': "SELECT inside an explicit transaction is supported on the simple query protocol only (the extended-protocol hook cannot see the portal's result format, and answering a binary portal with text would corrupt it)"}]
+A8 RESULT: pass=14 fail=0 xfail=2 skip=0
+PASS extra SCRAM + TLS verify-full certificate validation

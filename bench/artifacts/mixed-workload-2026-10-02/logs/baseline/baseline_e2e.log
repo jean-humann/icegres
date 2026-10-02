@@ -1,0 +1,441 @@
+[1;34m==>[0m checking the externally provisioned test stack
+[1;32mPASS[0m lakehouse stack healthy
+[1;32mPASS[0m using explicit prebuilt binaries in /tmp/icegres-baseline-fixed-01a0fc62
+[1;34m==>[0m seeding demo data
+[1;32mPASS[0m icegres seed
+[1;34m==>[0m starting icegres serve on port 5439
+[1;32mPASS[0m server ready on port 5439
+[1;34m==>[0m (a) seeded row counts
+[1;32mPASS[0m demo.cities count (== 20)
+[1;32mPASS[0m demo.trips seeded rows (trip_id 1..280) (== 280)
+[1;34m==>[0m (b) WHERE filter
+[1;32mPASS[0m seeded trips with distance_km > 20 (== 104)
+[1;34m==>[0m (c) aggregate GROUP BY
+[1;32mPASS[0m top city by trips (city|trips|avg_fare) (== Berlin|21|25.42)
+[1;34m==>[0m (d) JOIN
+[1;32mPASS[0m top country by trips via join (country|trips) (== United Kingdom|33)
+[1;34m==>[0m (e) INSERT over pgwire
+[1;32mPASS[0m INSERT command tag (== INSERT 0 1)
+[1;32mPASS[0m demo.trips count after INSERT (== 525)
+[1;32mPASS[0m inserted row readable from a new connection (== 990270|E2E City|1.23|4.56|2026-07-05 12:34:56.000000)
+[1;34m==>[0m (f) lakehouse storage and catalog registration
+[1;32mPASS[0m demo.trips registered in Lakekeeper catalog
+[1;32mPASS[0m demo.trips has 159 Parquet data file(s) on RustFS under s3://lakehouse/warehouse/01a0fcde-8f0e-7883-ac17-c93586d334ad/01a0fce5-2aaf-7501-9739-cce3c6d8f0c7/data/
+[1;32mPASS[0m demo.cities registered in Lakekeeper catalog
+[1;32mPASS[0m demo.cities has 1 Parquet data file(s) on RustFS under s3://lakehouse/warehouse/01a0fcde-8f0e-7883-ac17-c93586d334ad/01a0fce5-2a85-7be2-adf4-bbf86f3954e4/data/
+[1;34m==>[0m (g) restart durability
+[1;32mPASS[0m demo.trips count after server restart (== 525)
+[1;32mPASS[0m seeded rows intact after restart (== 280)
+[1;32mPASS[0m wire-inserted row survived restart (== 990270)
+[1;34m==>[0m (h) auth + TLS on :5443
+[1;32mPASS[0m auth+TLS server ready on :5443
+[1;32mPASS[0m right password over sslmode=require (== 1)
+[1;32mPASS[0m right password + sslmode=verify-full (pinned dev cert) (== 1)
+[1;32mPASS[0m wrong password rejected
+[1;32mPASS[0m unknown user rejected
+[1;32mPASS[0m TLS handshake proven by openssl s_client (TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384)
+[1;32mPASS[0m authenticated+encrypted query result (== 20)
+[1;34m==>[0m (i) UPDATE/DELETE copy-on-write DML
+[1;32mPASS[0m UPDATE command tag (== UPDATE 1)
+[1;32mPASS[0m updated row readable from a new connection (== 990271|DML Update|123.45)
+[1;32mPASS[0m DELETE command tag (== DELETE 1)
+[1;32mPASS[0m deleted row gone from a new connection (== 0)
+[1;32mPASS[0m sibling row survived the DELETE (== 990271)
+[1;32mPASS[0m seeded rows untouched by DML (== 280)
+[1;32mPASS[0m pre-DML snapshot still serves the deleted row (== 1)
+[1;32mPASS[0m pre-DML snapshot still serves the pre-update fare (== 10.0)
+[1;32mPASS[0m DML conflict retry: 409 from Lakekeeper on attempt 1, committed on attempt 2
+[1;32mPASS[0m conflict-retried DELETE took effect (== 0)
+[1;34m==>[0m (j) explicit transactions BEGIN/COMMIT/ROLLBACK
+[1;32mPASS[0m txn INSERT visible inside the transaction (read-your-own-writes)
+[1;32mPASS[0m ROLLBACK undid the INSERT (new connection) (== 0)
+[1;32mPASS[0m COMMIT produced exactly ONE new snapshot for 4 statements (== 200)
+[1;32mPASS[0m post-commit state (INSERT+UPDATE composed) (== 990273|99.0)
+[1;32mPASS[0m post-commit state (INSERT+DELETE composed away) (== 0)
+[1;32mPASS[0m failed statement aborts the txn; COMMIT rolls back
+[1;32mPASS[0m nothing from the aborted txn landed (== 0)
+[1;32mPASS[0m concurrent writer -> COMMIT fails with serialization_failure (first-committer-wins)
+[1;32mPASS[0m loser txn's row absent, winner's row present (== 0|1)
+[1;34m==>[0m (j2) atomic multi-table transactions + whole-lakehouse branches
+[1;32mPASS[0m both tables visible from new connections after ONE COMMIT (== 1|1)
+[1;32mPASS[0m exactly one new snapshot per table (== 1|1)
+[1;32mPASS[0m COMMIT went through the atomic transactions/commit endpoint (== 1)
+[1;32mPASS[0m staged conflict -> 40001 serialization_failure (all-or-nothing, retryable)
+[1;32mPASS[0m NEITHER table has the loser txn's rows; the winner's row landed (== 0|0|1)
+[1;32mPASS[0m conflicted COMMIT wrote no snapshot (only the winner's on table b) (== 1|2)
+[1;32mPASS[0m nested-namespace fixture: demo_nested.child.nested_t with one (empty) snapshot
+[1;32mPASS[0m branch create-all: ref present on every table (trips, cities, e2e_mt_a, e2e_mt_b)
+[1;32mPASS[0m create-all reached the NESTED namespace (ref on demo_nested.child.nested_t) (== 424242424242)
+[1;32mPASS[0m duplicate create-all rejected (all-or-nothing, nothing applied)
+[1;32mPASS[0m branch drop-all: ref removed from every table
+[1;32mPASS[0m drop-all removed the ref from the NESTED table too (== absent)
+[1;32mPASS[0m drop-all errors when no table has the branch
+[1;34m==>[0m (k) PK enforcement (--enforce-pk) on :5448
+[1;32mPASS[0m first insert accepted (== INSERT 0 1)
+[1;32mPASS[0m duplicate key rejected (23505 unique violation)
+[1;32mPASS[0m NULL key rejected (23502 not-null violation)
+[1;32mPASS[0m duplicate against the txn's own buffered rows rejected
+[1;32mPASS[0m table holds exactly the accepted rows (== 1|a)
+[1;34m==>[0m (l) buffered write mode (--write-buffer-ms 1500) on :5449
+[1;32mPASS[0m startup WARN present (acked-write loss window documented)
+[1;32mPASS[0m burst of 25 rows readable instantly on new connections with ZERO new Iceberg snapshots (union read, acked from the buffer)
+[1;32mPASS[0m group commit: 5 INSERT statements (25 rows) produced 1 snapshot(s) (sync mode would produce 5)
+[1;32mPASS[0m all burst rows committed after the flush cadence (== 25)
+icegres/tests/e2e.sh: line 988: 67489 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$BUF_PORT" --write-buffer-ms "$BUF_MS" >> "$BUF_LOG" 2>&1
+[1;32mPASS[0m committed burst survived the unclean kill + restart (== 25)
+[1;32mPASS[0m burst visible on the default-mode server (cross-server = commit cadence) (== 25)
+[1;32mPASS[0m UPDATE right after a buffered INSERT (flush fence) (== UPDATE 1)
+[1;32mPASS[0m fenced row readable with the updated value (== 990301|42.0)
+[1;34m==>[0m (m) zero-copy branches: main on :5439, branch 'e2e_dev' on :5440
+[1;32mPASS[0m branch create e2e_dev (zero-copy snapshot ref)
+[1;32mPASS[0m branch list shows e2e_dev at main's head (5819946930405823830)
+[1;32mPASS[0m duplicate branch create rejected (atomic create via assert-ref-snapshot-id=null)
+[1;32mPASS[0m both endpoints serve the shared history (same count) (== 553)
+[1;32mPASS[0m INSERT on the dev endpoint (== INSERT 0 1)
+[1;32mPASS[0m dev endpoint sees its row (new connection) (== 1)
+[1;32mPASS[0m main endpoint does NOT see the dev row (== 0)
+[1;32mPASS[0m main total unchanged by the dev write (== 553)
+[1;32mPASS[0m main endpoint sees its row (== 1)
+[1;32mPASS[0m dev endpoint does NOT see the main row (== 0)
+[1;32mPASS[0m UPDATE on the dev endpoint (== UPDATE 1)
+[1;32mPASS[0m updated fare visible on dev (== 99.5)
+[1;32mPASS[0m txn row committed to the branch, invisible on main (== 1|0)
+[1;32mPASS[0m seeded rows intact on BOTH endpoints (== 280|280)
+[1;32mPASS[0m branch heads diverged (main=8881770502465046999, e2e_dev=4280903700757776707) with shared history below the fork
+[1;32mPASS[0m table without the branch ref fails loudly (no silent fallback to main)
+[1;32mPASS[0m dropping 'main' is refused
+[1;32mPASS[0m branch drop removed the ref
+[1;32mPASS[0m main state fully intact after the branch lifecycle (dev row|main row|seeded) (== 0|1|280)
+[1;34m==>[0m (p5) branch diff/merge + AS OF: branch 'e2e_p5dev' on :5470
+[1;32mPASS[0m branch diff: created/dropped/advanced/diverged matrix + fork + summary-reported deltas
+[1;32mPASS[0m diff --json: statuses + a-side delta + fork + rows_source (== advanced-a|2|966117053533594814|summary-reported|diverged|dropped)
+[1;32mPASS[0m diff --table: per-snapshot lineage lines for a's two branch commits (== 2)
+[1;32mPASS[0m refused merge moved NO ref (a still at the fork on main) (== 966117053533594814)
+[1;32mPASS[0m diverged table => per-table conflict report + whole-run refusal, nothing applied
+[1;32mPASS[0m dry run moved nothing (main head of a unchanged) (== 966117053533594814)
+[1;32mPASS[0m raced merge moved NO ref (== 966117053533594814)
+[1;32mPASS[0m injected foreign commit (real 409) aborts the merge cleanly, first-committer-wins
+[1;32mPASS[0m main fast-forwarded to the branch head on a (== 2428292390482448574)
+[1;32mPASS[0m branch rows now readable on the MAIN endpoint (== 3)
+[1;32mPASS[0m raced multi-table merge moved NEITHER head (atomic, nothing applied) (== 1196562291061086482|3237579448633343738)
+[1;32mPASS[0m BOTH to-heads moved together to their branch heads (== 9186099087169681197|1156562843421029686)
+[1;32mPASS[0m both tables' branch rows readable on main after the cut (== 2|2)
+[1;32mPASS[0m atomic multi-table fast-forward: to-heads move together or not at all
+[1;32mPASS[0m AS OF <snapshot_id> reads the pinned fork state (1 row) vs now (3) (== 1|3)
+[1;32mPASS[0m AS OF <head snapshot id> equals now (== 3)
+[1;32mPASS[0m AS OF TIMESTAMP (1 ms after the fork commit) resolves just-before (== 1)
+[1;32mPASS[0m AS OF over the EXTENDED protocol (psql \bind) (== 1)
+[1;32mPASS[0m AS OF before the table's first snapshot fails loudly
+[1;32mPASS[0m 'AS OF' inside a string literal is untouched (== 0)
+[1;32mPASS[0m p5 cleanup (branch server stopped, scratch refs/tables dropped)
+[1;34m==>[0m (p7) icegres verify: dir + pg + quorum green, sabotaged tail caught
+[1;32mPASS[0m verify ignores ICEGRES_TAIL_*: backend none, durability SKIPs (0 pass/0 fail/1 skip) (== none|0|0|1|SKIP)
+[1;32mPASS[0m bare verify ignores the serve tail env vars (backend none, loud SKIP, no tail touched)
+[1;32mPASS[0m verify dir: 4 passed, 0 failed, 2 loud skips (fencing+failover) (== 4|0|2)
+[1;32mPASS[0m verify dir: every check names its claim + doc section (== 0)
+[1;32mPASS[0m verify dir: scratch namespace is run-scoped (== icegres_verify_)
+[1;32mPASS[0m verify --tail-dir: green, skips loud, scratch tail dir cleaned up
+NOTICE:  database "e2e_verify_tail" does not exist, skipping
+[1;32mPASS[0m verify pg: 5 passed (fencing included), 0 failed, failover skipped (== 5|0|1|PASS)
+[1;32mPASS[0m verify pg: dropped its scratch icegres_tail schema on exit (== f)
+[1;32mPASS[0m verify pg: green incl. advisory-lock fencing; occupied tail database refused
+[1;32mPASS[0m verify quorum: full matrix green (6 passed, failover PASS, 0 skips) (== 6|0|0|PASS)
+[1;32mPASS[0m verify --tail-quorum: durability/exactly-once/fencing/freshness/failover all re-proven
+[1;32mPASS[0m sabotaged tail: the durability suite is marked FAIL in the report (== FAIL)
+[1;32mPASS[0m verify FAILS against a sabotaged tail (exit 1 — the lie is caught, not reported green)
+[1;34m==>[0m (n) icegresd control plane on :5444 (main compute :5445, idle 2s)
+[1;32mPASS[0m icegresd listening on :5444
+[1;32mPASS[0m first connection through icegresd wakes the compute and answers (== 20)
+[1;32mPASS[0m status file reports the main compute (pid 67897 on :5445)
+[1;32mPASS[0m compute idle-exited (scale-to-zero): process gone, slot marked stopped
+[1;32mPASS[0m reconnect after idle auto-wakes the compute (== 1)
+[1;32mPASS[0m wake-after-idle latency: 51ms (cold start + splice setup, incl. psql overhead)
+[1;32mPASS[0m branch endpoint INSERT via icegresd (== INSERT 0 1)
+[1;32mPASS[0m branch endpoint sees its row (new connection via icegresd) (== 1)
+[1;32mPASS[0m main endpoint (dbname icegres) does NOT see the branch row (== 0)
+[1;32mPASS[0m per-branch compute spawned on demand (branch:e2e_pxy on ephemeral :61182, state running)
+[1;32mPASS[0m kill -9 mid-session: supervisor restarted the compute (restarts 0 -> 1)
+[1;32mPASS[0m next connection after the crash answers (== 20)
+[1;32mPASS[0m unclean exit logged loudly by the supervisor
+[1;32mPASS[0m icegresd shutdown terminated its computes (no leftovers)
+[1;34m==>[0m (n7) icegresd session pooling on :5444 (pool 4, pool-idle 3s, compute idle 2s)
+[1;32mPASS[0m first pooled-proxy connection wakes the compute and answers (== 1)
+[1;32mPASS[0m pool warmed to 4 spare backend conns after the wake
+[1;32mPASS[0m 15 sequential short-lived connections served (15 from the warm pool, rest direct overflow)
+[1;32mPASS[0m SET applies inside its own pooled session (== 5555ms)
+[1;32mPASS[0m SET does NOT leak into the next pooled session (== 0)
+[1;32mPASS[0m abandoned txn from the previous pooled session is invisible (implicit rollback) (== 0)
+[1;32mPASS[0m client with a different user bypasses the pool and answers (== 1)
+[1;32mPASS[0m different-user client served via direct (non-pooled) connection
+[1;32mPASS[0m pool idle-drained and the compute idle-exited (scale-to-zero preserved under pooling)
+[1;32mPASS[0m connection after drain re-wakes the compute (== 1)
+[1;32mPASS[0m wake after drain re-warmed the pool
+[1;32mPASS[0m pooled icegresd shutdown terminated its computes (no leftovers)
+[1;34m==>[0m (o) ORM/driver compatibility probe (bench/clients/a8_orm_probe.py)
+    PASS psycopg2 connect+query (simple protocol) -- count=554, server_version=16.6-pgwire-0.38.3
+    PASS pg8000 connect+query (extended protocol) -- bound-parameter count=20
+    SKIP psycopg2 connect with SCRAM auth over TLS -- ICEGRES_PROBE_SECURE_* not set
+    SKIP wrong password rejected (28P01) -- ICEGRES_PROBE_SECURE_* not set
+    PASS SQLAlchemy inspect(): schemas+tables -- {'schemas': ['demo', 'mixed_7bbc3ba48d3f'], 'tables': ['adbc_ingest', 'adbc_ingest$manifests', 'adbc_ingest$snapshots', 'cities']}
+    PASS SQLAlchemy inspect(): columns+types of demo.trips -- [('trip_id', 'BIGINT'), ('city', 'TEXT'), ('distance_km', 'DOUBLE PRECISION'), ('fare', 'DOUBLE PRECISION'), ('ts', 'TIMESTAMP')]
+    PASS reflect demo.trips into a Table object -- demo.trips
+    PASS ORM expression: SELECT + filter -- rows(distance_km>10)=189
+    PASS ORM expression: aggregate GROUP BY -- [('Amsterdam', 14), ('Barcelona', 11), ('Berlin', 21)]
+    PASS pandas read_sql of a join -- shape=(20, 4), first={'city': 'Amsterdam', 'population': 921402, 'trips': 14, 'avg_fare': 20.845000000000002}
+    XFAIL psycopg2 server-side (named) cursor -- DECLARE CURSOR/FETCH not implemented by the DataFusion pgwire front-end (architecturally out of scope; use client-side cursors) [FeatureNotSupported: statement is not supported inside a transaction block: this statement type
+    ]
+    PASS prepared-statement reuse (pg8000) -- same prepared stmt, two executions: trip 1 -> Lisbon, trip 2 -> Lisbon
+    PASS transaction BEGIN/ROLLBACK via psycopg2 -- insert visible in txn (1), gone after rollback (0)
+    PASS transaction BEGIN/COMMIT via psycopg2 (cross-connection) -- committed row visible from a new connection (1), cleaned up
+    PASS SQLAlchemy over pg8000, autocommit (reflect+query) -- reflected demo.cities ['city', 'country', 'population'], count=20
+    XFAIL pg8000 bound SELECT inside explicit transaction (extended protocol) -- documented limit: extended-protocol SELECT inside an explicit transaction is rejected with 0A000 (transactional SELECT is simple-protocol only; failing query: BEGIN; parameterized SELECT from demo.trips) [DatabaseError: {'S': 'ERROR', 'C': '0A000', 'M': "SELECT inside an explicit transaction is supported on the simple query protocol only (the extended-protocol hook cannot see the portal's result format, and answering a binary portal with text would corrupt it)"}]
+    A8 RESULT: pass=12 fail=0 xfail=2 skip=2
+[1;32mPASS[0m ORM/driver clients green (A8 RESULT: pass=12 fail=0 xfail=2 skip=2)
+[1;34m==>[0m (p) ADBC probe: flight-serve on :50051 (+auth on :50052), pgwire COPY lane on :5439
+[1;32mPASS[0m flight-serve up on :50051 and :50052 (basic auth)
+    PASS flight: connect + query (Arrow stream) -- seeded count=280 via GetFlightInfo->DoGet
+    PASS flight: adbc_get_objects catalogs/schemas/tables/columns -- catalog=icegres schema=demo tables>=9 trips columns=['trip_id', 'city', 'distance_km', 'fare', 'ts']
+    PASS flight: get_table_types + get_info (SqlInfo) -- table_types=['TABLE'] vendor=icegres 0.1.0
+    PASS flight: parameterized query ($1 bind) -- trip 7 -> ('Paris', 38.01)
+    PASS flight: prepared statement reuse (2 param sets) -- two executions, params 7/8 -> [(7, 'Paris'), (8, 'Vienna')]
+    PASS flight: DML via ExecuteUpdate with affected counts -- INSERT=1 UPDATE=1 (fare read back 5.5) DELETE=1
+    PASS flight: executemany prepared INSERT (bound rows) -- rowcount=2 visible=2 cleanup=2 (per-row commits; bulk -> adbc_ingest)
+    PASS flight: BULK INGEST adbc_ingest(mode=append) -- 5000 rows in 17 ms (296,332 rows/s), visible=5000
+    PASS flight: bulk ingest = ONE Iceberg commit ($snapshots) -- 100 rows -> exactly 1 Iceberg commit
+    PASS flight: ingest mode=create rejected loudly (append-only scope) -- rejected as designed: NOT_FOUND: [FlightSQL] table demo.a11_no_such_table does not exist; icegres bulk ingest appends into existing tables onl
+    PASS flight: statement schema metadata (execute_schema) -- schema without execution: [('trip_id', 'int64'), ('fare', 'double')]
+    PASS flight: basic auth handshake (--auth-file) -- no-creds rejected, wrong-pw rejected, right creds query count=280
+    PASS pg: adbc_driver_postgresql connect (pg_type probe on connect) -- <adbc_driver_manager.dbapi.Connection object at 0x1168f1940>
+    PASS pg: COPY-backed reads (count/point/GROUP BY) -- count=280 point=('Paris', 38.01) top=[('Berlin', 21), ('London', 21)] (all via COPY ... TO STDOUT binary)
+    PASS pg: Arrow result fetch (COPY binary -> Arrow) -- fetch_arrow_table: 5 rows, cols=['trip_id', 'distance_km']
+    PASS pg: parameterized query ($1 prepared, binary result) -- trip 7 -> ('Paris',)
+    PASS pg: adbc_get_objects over pg_catalog -- schemas via pg_catalog: ['demo', 'mixed_7bbc3ba48d3f']
+    PASS pg: DML INSERT/DELETE with rowcounts -- INSERT rowcount=1 visible=1 DELETE rowcount=1
+    XFAIL pg: bulk ingest via COPY FROM STDIN -- out of scope by design: the pg driver ingests via COPY ... FROM STDIN (FORMAT binary), which icegres rejects — ADBC bulk ingest is served by the Flight SQL lane (CommandStatementIngest) [ProgrammingError: INVALID_ARGUMENT: [libpq] Column "trip_id" does not exist in target table "demo" . "adbc_ingest"]
+    XFAIL pg: parameterized SELECT inside driver transaction -- pre-existing documented limit (0A000): extended-protocol SELECT inside an explicit transaction is simple-protocol only; use autocommit=True (as the read steps above do) [ProgrammingError: INVALID_ARGUMENT: [libpq] Failed to execute prepared statement: PGRES_FATAL_ERROR ERROR:  SELECT inside an explicit transaction is supported on the simple query protocol only (the extended-protocol hook cannot see the portal's result format, and answering a binary portal with tex]
+    A11 RESULT: pass=18 fail=0 xfail=2 skip=0
+[1;32mPASS[0m ADBC first-class green (A11 RESULT: pass=18 fail=0 xfail=2 skip=0)
+[1;32mPASS[0m Flight-native authorization enforced (granted read allowed; ungranted table SELECT + write denied 42501)
+    PASS dbapi connect + SELECT 1
+    PASS dbapi demo.trips query -- 5 rows, description=['trip_id', 'city']
+    PASS sqlalchemy engine connect (datafusion+flightsql)
+    PASS reflection get_schema_names -- 2 schemas, demo present
+    PASS reflection get_table_names(demo) -- 9 tables, trips present
+    PASS reflection get_columns(demo.trips) -- columns=['trip_id', 'city', 'distance_km', 'fare', 'ts']
+    PASS SQL Lab-shaped aggregate -- top city=E2E Buffered trips=225
+    PASS preview SELECT * LIMIT 10 -- 10 rows x 5 cols
+    PASS secured: no credentials rejected
+    PASS secured: wrong password rejected
+    PASS secured: correct credentials query
+    A13 RESULT: pass=11 fail=0 xfail=0 skip=0
+[1;32mPASS[0m flightsql-dbapi (Superset stack) green (A13 RESULT: pass=11 fail=0 xfail=0 skip=0)
+[1;32mPASS[0m flight-serve servers stopped
+[1;34m==>[0m (q) JDBC client probe (bench/clients/a9_jdbc_probe.sh)
+    PASS: DriverManager.getConnection(jdbc:postgresql://127.0.0.1:5439/icegres) — pgjdbc startup handshake accepted
+    PASS: DatabaseMetaData product=PostgreSQL version=16.6-pgwire-0.38.3 major=16
+    PASS: getTables(schema=demo) lists trips and cities (9 tables)
+    PASS: getColumns(demo.trips): 5 columns; trip_id=int8 ts=timestamp fare=float8
+    PASS: Statement SELECT count(*) deterministic slice = 280
+    PASS: PreparedStatement setLong/setString x7 executions (crosses prepareThreshold=5) count=280
+    PASS: ResultSetMetaData on live result: trip_id:int8, city:text, fare:float8, ts:timestamp
+    PASS: executeUpdate INSERT (trip_id=940208) + parameterized readback
+    PASS: setAutoCommit(false): INSERT + rollback() leaves no row (checked from a new connection)
+    XFAIL: SELECT inside explicit transaction (extended protocol) -- documented 0A000: org.postgresql.util.PSQLException: ERROR: SELECT inside an explicit transaction is supported on the simple query protocol only (the extended-protocol hook cannot see the portal's result format, and answering a binary portal with text would corrupt it)
+    PASS: setAutoCommit(false): INSERT + commit() visible from a new connection
+    PASS: Connection.close() clean
+    A9 RESULT: pass=11 xfail=1 fail=0
+[1;32mPASS[0m JDBC client green (A9 RESULT: pass=11 xfail=1 fail=0)
+[1;34m==>[0m (r) ODBC client probe (bench/clients/a10_odbc_probe.sh)
+[1;34m==>[0m     SKIPPED: pyodbc not available (apt install unixodbc odbc-postgresql; pip install pyodbc)
+[1;34m==>[0m (r2) Npgsql client probe (bench/clients/a14-npgsql-probe)
+[1;34m==>[0m     SKIPPED: dotnet SDK not available (apt install dotnet-sdk-8.0)
+[1;34m==>[0m (s) authorization probe (bench/clients/authz_probe.sh)
+        PASS authz: alice (read demo ns) SELECT trips allowed
+        PASS authz: alice INSERT denied (42501)
+        PASS authz: alice SELECT cities allowed (namespace grant inherits)
+        PASS authz: bob (write demo.trips) INSERT allowed
+        PASS authz: bob SELECT cities denied (only trips granted)
+        PASS authz: bob JOIN trips+cities denied on cities
+        PASS authz: admin (own warehouse) reads both tables
+        PASS authz: pg_catalog/information_schema metadata is free
+    A12 RESULT: pass=8 fail=0 skip=0
+[1;32mPASS[0m authorization enforced (A12 RESULT: pass=8 fail=0 skip=0)
+[1;34m==>[0m (t) snapshot expiry (maintain expire-snapshots)
+[1;32mPASS[0m five writes make five snapshots (== 5)
+[1;32mPASS[0m expiry keeps exactly the newest two snapshots (== 2)
+[1;32mPASS[0m current head survives expiry (never expired out from under a reader)
+[1;32mPASS[0m data is intact after expiry (metadata-only op) (== 5)
+[1;32mPASS[0m expire-snapshots trims to newest-N, keeps head, is idempotent
+[1;34m==>[0m (u) strict transaction mode (ICEGRES_TXN_STRICT) on :5450
+[1;32mPASS[0m strict mode + Lakekeeper: multi-table COMMIT applied atomically (== 1|1)
+[1;32mPASS[0m strict mode refuses multi-table COMMIT when the catalog lacks the endpoint (0A000)
+[1;32mPASS[0m strict refusal applied nothing to either table (atomic rollback) (== 1|1)
+[1;32mPASS[0m strict mode still commits single-table transactions (== 3)
+[1;34m==>[0m (v) buffered durability: kill-loss vs clean-shutdown-flush on :5451
+[1;32mPASS[0m unflushed acked row readable on the buffering server (union view) (== 1)
+[1;32mPASS[0m unflushed acked row NOT yet committed (invisible to the sync server) (== 0)
+icegres/tests/e2e.sh: line 2207: 69743 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$VBUF_PORT" --write-buffer-ms "$VBUF_MS" >> "$VBUF_LOG" 2>&1
+[1;32mPASS[0m unflushed acked row LOST after the unclean kill (durability contract is real) (== 0)
+[1;32mPASS[0m kill-loss: an acked-but-unflushed write is genuinely lost on SIGKILL
+[1;32mPASS[0m clean-flush row is unflushed pre-SIGTERM (invisible to the sync server) (== 0)
+[1;32mPASS[0m clean SIGTERM flushed the buffer before exit (log confirms)
+[1;32mPASS[0m clean-flush row COMMITTED to the lake by the shutdown flush (sync server sees it) (== 1)
+[1;32mPASS[0m clean-flush row survives the restart (durably in Iceberg) (== 1)
+[1;32mPASS[0m clean-shutdown-flush: an acked-but-unflushed write survives a graceful stop
+[1;34m==>[0m (w) observability + hardening (#9/#11/#4/#13)
+[1;32mPASS[0m new query metrics exposed (in_flight/slow_total=1/duration)
+[1;32mPASS[0m query timing WARNs correlated to a per-connection span (conn id + peer)
+[1;32mPASS[0m per-peer failed-auth backoff escalates (first=23ms -> later=2292ms)
+[1;32mPASS[0m correct password still authenticates despite the throttle (== 1)
+    /private/tmp/icegres-review-venv-01a0fc62/lib/python3.14/site-packages/adbc_driver_manager/dbapi.py:369: Warning: Cannot disable autocommit; conn will not be DB-API 2.0 compliant
+      warnings.warn(
+    RESULT tls_ok=True plain_rejected=True
+[1;32mPASS[0m Flight in-process TLS: ADBC grpc+tls query works, plaintext client rejected
+[1;34m==>[0m (x) keyed tail upserts (Phase 2) on :5457
+[1;32mPASS[0m seed flush produced the first snapshot (== 1)
+[1;32mPASS[0m 20 sequential keyed UPDATEs acked (total 517 ms ≈ 25 ms/stmt incl. psql startup)
+[1;32mPASS[0m mid-window SELECT sees the NEWEST value (union read) (== v20)
+[1;32mPASS[0m no per-statement snapshots: still only the seed commit (== 1)
+[1;32mPASS[0m one flush window = ONE snapshot for 20 updates (== 2)
+[1;32mPASS[0m post-flush value is the last write (== v20)
+[1;32mPASS[0m exactly one row for the key (no duplicates) (== 1)
+[1;32mPASS[0m keyed DELETE hides the row mid-window (union read) (== 0)
+[1;32mPASS[0m same-window re-INSERT after the keyed DELETE is visible (union) (== reborn|1)
+[1;32mPASS[0m delete-then-reinsert made no mid-window snapshots (== 2)
+[1;32mPASS[0m flush committed the delete-then-reinsert as ONE snapshot (== 3)
+[1;32mPASS[0m committed row survives the same-window delete-then-reinsert, exactly once (== reborn|1)
+[1;32mPASS[0m time travel to the pre-update snapshot shows the OLD value (== before)
+[1;34m==>[0m (y) orphan-file GC (maintain remove-orphans)
+[1;32mPASS[0m stranded data files present before GC (4 inserts + 2 rewrites) (== 6)
+[1;32mPASS[0m dry run names exactly the 4 insert-era Parquet files as orphans (== 4)
+[1;32mPASS[0m dry run deleted NOTHING (object count unchanged) (== 28)
+[1;32mPASS[0m dry run left every data file in place (== 6)
+[1;32mPASS[0m dry run reports 15 orphan(s) and deletes nothing
+[1;32mPASS[0m refused execute deleted NOTHING (object count unchanged) (== 28)
+[1;32mPASS[0m execute removed exactly the orphan set from the object store (== 13)
+[1;32mPASS[0m live data files survive the GC (newest rewrite + its DELETED-entry predecessor) (== 2)
+[1;32mPASS[0m table fully readable after GC (rows + last update intact) (== 4|u2|u2)
+[1;32mPASS[0m orphan GC: dry-run/execute/rerun contract holds (15 orphans reclaimed)
+[1;34m==>[0m (z) freshness refresher (--freshness-ms 25) + plan cache on :5459
+[1;32mPASS[0m startup WARN present (bounded-staleness contract stated)
+[1;32mPASS[0m freshness server serves the seeded rows (== 280)
+[1;32mPASS[0m foreign commit visible on the freshness server within 45 ms (deadline 10000 ms >> 25 ms bound)
+[1;32mPASS[0m own INSERT visible immediately (no refresh wait) (== 1)
+[1;32mPASS[0m own UPDATE visible immediately (no refresh wait) (== 42.5)
+[1;32mPASS[0m staleness gauge exported; repeated SELECT hit the plan cache (hits=1)
+[1;32mPASS[0m buffered row visible on first read (union view) (== 1)
+[1;32mPASS[0m buffered row visible on repeated identical read (no stale cached plan) (== 1)
+[1;32mPASS[0m overlay-bearing tables never hit the plan cache (== 0)
+[1;32mPASS[0m freshness section cleanup (rows removed)
+[1;34m==>[0m (p3) open tail API + peer overlays (A buffering :5464 + B reader :5465)
+[1;32mPASS[0m peer overlay: A's buffered INSERT visible on B in 1928ms (flush cadence 8000ms)
+[1;32mPASS[0m keyed UPDATE on A replaces (not duplicates) on B, in 26ms (== 1)
+    PASS catalog: REST config -- prefix=8db5c20c-be64-11f1-a626-c756fa5eb600
+    PASS write: 3 buffered INSERTs acked -- trip_id base=980501
+    PASS write: keyed UPDATE + DELETE acked -- on 980502/980503
+    PASS committed: time-travel read + properties -- snapshot=None committed_probe_rows=0
+    PASS tail: TailSnapshot -- items=7 high=7 wm_key=icegres.tail-seq.1c7767c2-8d1f-42d9-87b5-10dca298eb4d pk=['trip_id']
+    PASS merge: applied the watermark rule -- w=-1 merged=3
+    PASS merged-fresh view == server union read -- 3 rows agree (the LTAP trick, externally)
+    PASS keyed: UPDATE visible + DELETE suppressed in the merged view -- row 980502='p1-updated', 980503 present=False
+    PASS cleanup: probe rows deleted
+    P1TAIL RESULT: pass=9 fail=0 skip=0
+[1;32mPASS[0m p1_tail_reader.py: external merged-fresh read == server union read
+    PASS baseline -- sentinel row absent (count=0)
+    PASS fresh ticket observes the row (count=1)
+    PASS pre-write ticket serves FRESH results at DoGet (count=1, want 1)
+    P1STALE RESULT: pass=3 fail=0 status=PASS
+[1;32mPASS[0m p1_stale_probe.py: pre-write Flight ticket serves FRESH results at DoGet
+icegres/tests/e2e.sh: line 2842: 70121 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$P1A_PORT" --write-buffer-ms "$P1A_MS" --tail-dir "$P1_TAIL_DIR" --tail-api-port "$P1_TAIL_API" >> "$P1A_LOG" 2>&1
+[1;32mPASS[0m B keeps answering after A is killed (fallback to commit cadence; count=0)
+[1;32mPASS[0m acked pre-crash row landed after restart (tail replay + flush; B sees it)
+    P1PERF RESULT: p50=6.99 p95=8.51 n=15 target=none status=REPORT
+[1;32mPASS[0m p1_flight_perf.py: flight q1 measured over the tail-api listener (debug build, report-only; release bound gated in bench 4e)
+    PASS baseline -- sentinel row absent (count=0)
+    PASS fresh ticket observes the row (count=1)
+    PASS pre-write ticket serves FRESH results at DoGet (count=1, want 1)
+    P1STALE RESULT: pass=3 fail=0 status=PASS
+[1;32mPASS[0m p1_stale_probe.py vs --freshness-ms flight-serve: pinned pre-write ticket re-plans to FRESH at DoGet
+[1;32mPASS[0m flight plan stash HITS in freshness mode (flight_doget_stash_hit timing stage observed)
+[1;32mPASS[0m authed tail API accepts the ICEGRES_PEER_TAIL_USER subscriber (visible on B2 in 1392ms)
+[1;32mPASS[0m credential-less reader stays on commit cadence (buffered row invisible) (== 0)
+[1;32mPASS[0m credential-less subscriber rejected by the authed tail API (Unauthenticated; commit-cadence fallback)
+[1;32mPASS[0m P1 section cleanup (servers stopped, scratch table dropped)
+[1;34m==>[0m (aa) bin-pack compaction (maintain compact)
+[1;32mPASS[0m six single-row inserts land (count|sum(id)|sum(len)) (== 6|21|12)
+[1;32mPASS[0m fragmented layout: one data file per insert (== 6)
+[1;32mPASS[0m dry run wrote no data file (== 6)
+[1;32mPASS[0m dry run committed no snapshot (== 6)
+[1;32mPASS[0m row set identical post-compact (count|sum(id)|sum(len)) (== 6|21|12)
+[1;32mPASS[0m compact adds exactly ONE snapshot (== 7)
+[1;32mPASS[0m head snapshot is a replace with exact accounting (op|added|deleted|total-files|total-records) (== replace|1|6|1|6)
+[1;32mPASS[0m replaced files still present in the store (snapshot lineage preserved) (== 7)
+[1;32mPASS[0m replaced files are NOT orphans (pre-compact snapshots still reference them)
+[1;32mPASS[0m time travel to the pre-compact snapshot reads identical rows (== 6|21|12)
+[1;32mPASS[0m foreign reader (pyiceberg) agrees with the server post-compact (== 6|21|12)
+[1;32mPASS[0m conflict abort committed nothing (snapshot count unchanged) (== 9)
+[1;32mPASS[0m conflict abort left the rows intact (== 8|36|16)
+[1;32mPASS[0m compact aborts cleanly on a commit conflict (first-committer-wins, nothing applied)
+[1;32mPASS[0m row set identical after the second compact (== 8|36|16)
+[1;32mPASS[0m expiry-then-GC reclaims the replaced files (6 originals + 1 staged gone) (== 4)
+[1;32mPASS[0m table fully readable after the reclaim (== 8|36|16)
+[1;32mPASS[0m compaction lifecycle: compact -> not-orphans -> expire+GC reclaims (4 live files left)
+[1;32mPASS[0m compact refuses delete-manifest (merge-on-read) tables loudly
+[1;32mPASS[0m schema-divergence refusal committed nothing (snapshot count unchanged) (== 3)
+[1;32mPASS[0m compact refuses schema-divergent tables loudly (manifests behind the current schema id)
+[1;32mPASS[0m compact dry run refuses laundered old-schema files via the per-file field-id guard
+[1;32mPASS[0m laundered-file refusal committed nothing (snapshot count unchanged) (== 3)
+[1;32mPASS[0m compact --execute refuses laundered old-schema files (per-file Parquet field-id guard)
+[1;34m==>[0m (cat) B2 authenticated non-Lakekeeper catalog via OAuth2 gateway on :8182
+[1;32mPASS[0m catalog-gateway built (Go stdlib OAuth2 front door)
+[1;32mPASS[0m unauthenticated catalog call is rejected (401) (== 401)
+[1;32mPASS[0m bad bearer is rejected (401) (== 401)
+[1;32mPASS[0m config discovery handshake stays open (200) (== 200)
+[1;32mPASS[0m pre-minted bearer is accepted (200) (== 200)
+[1;32mPASS[0m client-credentials grant with a bad secret is rejected (401) (== 401)
+[1;32mPASS[0m client-credentials-minted bearer authenticates a catalog call (200) (== 200)
+[1;32mPASS[0m namespace created through the authenticated gateway front door
+[1;32mPASS[0m token-path: rows land through the authenticated write client (== 3)
+[1;32mPASS[0m token-path: SELECT sees all committed rows (== 5)
+[1;32mPASS[0m token-path: AS OF <snapshot> time-travels through the authenticated read client (== 3)
+[1;32mPASS[0m token prop: create/insert/select/time-travel all through the OAuth2 front door
+[1;32mPASS[0m credential-path: OAuth2 client-credentials read sees the committed rows (== 5)
+[1;32mPASS[0m credential-path: AS OF <snapshot> time-travel over the OAuth2-minted bearer (== 3)
+[1;32mPASS[0m credential prop: iceberg-rust minted its own bearer via the token endpoint and served reads/time-travel
+[1;32mPASS[0m no catalog secret leaked into the server logs (bearer/client-secret redacted)
+[1;32mPASS[0m verify (auth catalog): durability re-proven through the token-authenticated catalog (1 pass/0 fail/0 skip, PASS) (== 1|0|0|PASS)
+[1;32mPASS[0m verify (auth catalog): scratch namespace is run-scoped (== icegres_verify_)
+[1;32mPASS[0m verify (auth catalog): scratch namespace DROPPED via the authenticated client (404, not stranded) (== 404)
+[1;32mPASS[0m verify (P7): green against the OAuth2-guarded catalog; scratch namespace dropped through the authenticated client
+[1;32mPASS[0m verify (credential-only): write-based durability SKIPs loudly (0 pass/0 fail/1 skip, SKIP) (== 0|0|1|SKIP)
+[1;32mPASS[0m verify (credential-only): write-based suites SKIP loudly and name the --catalog-token fix
+[1;32mPASS[0m (cat) cleanup: gateway + serves stopped, scratch namespace dropped
+[1;34m==>[0m (ha) P3 HA: keepers up (data 5481-5483, lease 5484-5486), scratch table
+[1;32mPASS[0m 6 icekeeperd acceptors up (data trio + DEDICATED lease trio)
+[1;34m==>[0m (ha1) writer failover under load: kill -9 the quorum-tailed compute via icegresd on :5487
+[1;32mPASS[0m quorum-tailed compute wakes through icegresd (== 1)
+[1;32mPASS[0m failover_ms=218 (kill -9 writer under load -> first successful write on the replacement, via icegresd; debug build)
+[1;32mPASS[0m ZERO acked-row loss through the failover (36 acked inserts, incl. pre-kill window) (== 36)
+[1;34m==>[0m (ha1w) wedged-but-alive writer: poisoned tail detected via /health and replaced
+[1;32mPASS[0m poisoned (wedged-but-alive) compute detected via /health 503 and killed for replacement
+[1;32mPASS[0m ambiguous timed-out insert replayed exactly once on the replacement (== 1)
+[1;32mPASS[0m acked pre-wedge rows all present on the second replacement (== 36)
+[1;34m==>[0m (ha1z) zombie-writer fencing: SIGSTOP writer -> failover -> SIGCONT -> fenced
+[1;32mPASS[0m replacement W replayed the stopped writer's acked rows (== 38)
+[1;32mPASS[0m resumed zombie writer is FENCED (INSERT fails with the superseded error; no double-writer)
+[1;32mPASS[0m zombie's refused row never appears; owner's row does (== 0|1)
+[1;34m==>[0m (ha2) leader lease: icegresd A (:5490) + B (:5492), TTL 3000ms
+[1;32mPASS[0m leader A serves clients (== 1)
+[1;32mPASS[0m B is standby (status leader=false) (== false)
+[1;32mPASS[0m standby B spawned NOTHING (no double-spawn) (== 0)
+[1;32mPASS[0m one leader serves; the standby refuses clients (57P03) and spawns no computes
+icegres/tests/e2e.sh: line 4010: 72357 Killed: 9                  "$DBIN" serve --host "$PG_HOST" --port "$LSA_PORT" --main-port "$LSA_MAIN" --icegres-bin "$BIN" --idle-shutdown-secs 300 --pool-size 0 --lease-quorum "$HA_LEASE_QUORUM" --lease-ttl-ms "$LEASE_TTL_MS" --lease-holder-id e2e-a --status-file "$LSA_STATUS" >> "$LSA_LOG" 2>&1
+[1;32mPASS[0m kill -9 leader: standby held the lease in 2989ms (TTL 3000ms; expiry needs >= TTL of frozen observations by design)
+[1;32mPASS[0m clients reconnect against the new leader and keep working (== 20)
+[1;34m==>[0m (ha3) autoscaling-lite: '<db>:ro' pool on :5496 (max 2, threshold 1, idle 2s)
+[1;32mPASS[0m two held :ro sessions scaled the read pool to two RUNNING replicas (threshold 1)
+[1;32mPASS[0m read replica serves the writer's acked-but-UNFLUSHED row (peer-tail wired; event-bound, not commit-cadence)
+[1;32mPASS[0m writer keeps acking with two replicas up (replicas never opened the tail: env stripped)
+[1;32mPASS[0m idle read replicas reaped (existing idle scale-to-zero; next :ro connection re-wakes)
+[1;32mPASS[0m HA section cleanup (keepers stopped, scratch dropped)
+[1;34m==>[0m all assertions passed (295)

@@ -1,0 +1,6 @@
+   Compiling iceberg v0.9.1 (/private/tmp/icegres-mixed-gate-01a0fc62/icegres/vendor/iceberg-0.9.1)
+   Compiling icegres v0.1.0 (/private/tmp/icegres-mixed-gate-01a0fc62/icegres)
+   Compiling iceberg-catalog-rest v0.9.1
+   Compiling iceberg-storage-opendal v0.9.1
+   Compiling iceberg-datafusion v0.9.1
+    Finished `release` profile [optimized] target(s) in 1m 44s

@@ -1,0 +1,262 @@
+{
+  "hash_verified_files": 30,
+  "runs": {
+    "baseline-1": {
+      "artifact_sha256": "f8c9d35c5f1a75ebc351316f8ee63c8167c259f286687419a757439f1d933bdf",
+      "duration_seconds": 38.16619479190558,
+      "complete_correct_error_free": true,
+      "cleanup_checkpoint": "complete",
+      "recomputed": {
+        "transaction_ms": {
+          "n": 300,
+          "max": 258.17066617310047,
+          "p50": 111.7814,
+          "p95": 138.037,
+          "p99": 181.9831
+        },
+        "analytics_ms": {
+          "n": 3536,
+          "max": 45.843416126444936,
+          "p50": 10.6012,
+          "p95": 14.698,
+          "p99": 18.0121
+        },
+        "point_read_ms": {
+          "n": 3806,
+          "max": 44.92395813576877,
+          "p50": 9.8739,
+          "p95": 14.2393,
+          "p99": 17.8234
+        },
+        "freshness_ms": {
+          "n": 300,
+          "max": 25.28129192069173,
+          "p50": 12.3342,
+          "p95": 16.5922,
+          "p99": 18.7352
+        },
+        "transactions_per_second": {
+          "value": 7.860359190527032
+        },
+        "operations_per_second": {
+          "value": 200.22954978002528
+        }
+      },
+      "reported_rss_peak_mb": 326.484375
+    },
+    "candidate-1": {
+      "artifact_sha256": "1e78a8cb123a1709cf13c9a683246192080f82e577a3e510166192251c65df20",
+      "duration_seconds": 33.127492792205885,
+      "complete_correct_error_free": true,
+      "cleanup_checkpoint": "complete",
+      "recomputed": {
+        "transaction_ms": {
+          "n": 300,
+          "max": 174.36916683800519,
+          "p50": 95.8104,
+          "p95": 117.6468,
+          "p99": 137.2403
+        },
+        "analytics_ms": {
+          "n": 3010,
+          "max": 37.545999977737665,
+          "p50": 10.8361,
+          "p95": 15.1795,
+          "p99": 18.2482
+        },
+        "point_read_ms": {
+          "n": 3205,
+          "max": 37.062209099531174,
+          "p50": 10.1715,
+          "p95": 14.7607,
+          "p99": 17.7733
+        },
+        "freshness_ms": {
+          "n": 300,
+          "max": 20.96291701309383,
+          "p50": 12.4578,
+          "p95": 16.7108,
+          "p99": 18.9634
+        },
+        "transactions_per_second": {
+          "value": 9.055922278264985
+        },
+        "operations_per_second": {
+          "value": 196.66444547632128
+        }
+      },
+      "reported_rss_peak_mb": 313.25
+    },
+    "candidate-2": {
+      "artifact_sha256": "2815c2ec27ce25164736ca8c4288065b4b746774d2569816fc0520c2699aca4d",
+      "duration_seconds": 32.65094687510282,
+      "complete_correct_error_free": true,
+      "cleanup_checkpoint": "complete",
+      "recomputed": {
+        "transaction_ms": {
+          "n": 300,
+          "max": 148.86824996210635,
+          "p50": 95.8772,
+          "p95": 108.2475,
+          "p99": 126.4673
+        },
+        "analytics_ms": {
+          "n": 3011,
+          "max": 33.56020897626877,
+          "p50": 10.7412,
+          "p95": 14.5345,
+          "p99": 16.9176
+        },
+        "point_read_ms": {
+          "n": 3234,
+          "max": 34.64287496171892,
+          "p50": 9.9665,
+          "p95": 14.1368,
+          "p99": 16.8578
+        },
+        "freshness_ms": {
+          "n": 300,
+          "max": 27.654417091980577,
+          "p50": 12.2225,
+          "p95": 16.0352,
+          "p99": 17.4113
+        },
+        "transactions_per_second": {
+          "value": 9.18809494706439
+        },
+        "operations_per_second": {
+          "value": 200.45360476178809
+        }
+      },
+      "reported_rss_peak_mb": 339.765625
+    },
+    "baseline-2": {
+      "artifact_sha256": "a0d46a7abd1ff8ef0690ca966ee22b1338b7d664ac0754b04329450cd81392b4",
+      "duration_seconds": 37.81394520797767,
+      "complete_correct_error_free": true,
+      "cleanup_checkpoint": "complete",
+      "recomputed": {
+        "transaction_ms": {
+          "n": 300,
+          "max": 183.4575419779867,
+          "p50": 112.4244,
+          "p95": 126.0133,
+          "p99": 137.8173
+        },
+        "analytics_ms": {
+          "n": 3444,
+          "max": 27.26966585032642,
+          "p50": 10.9386,
+          "p95": 14.5955,
+          "p99": 17.0208
+        },
+        "point_read_ms": {
+          "n": 3675,
+          "max": 26.677916990593076,
+          "p50": 10.2828,
+          "p95": 14.1506,
+          "p99": 16.8816
+        },
+        "freshness_ms": {
+          "n": 300,
+          "max": 20.692833000794053,
+          "p50": 12.219,
+          "p95": 16.4901,
+          "p99": 18.4611
+        },
+        "transactions_per_second": {
+          "value": 7.933581073066889
+        },
+        "operations_per_second": {
+          "value": 196.19745993694417
+        }
+      },
+      "reported_rss_peak_mb": 334.515625
+    }
+  },
+  "pairs": [
+    {
+      "pair": 1,
+      "gate": "PASS",
+      "candidate_change_percent": {
+        "transaction_ms": {
+          "p50": -14.28770797288279,
+          "p95": -14.771546759202248,
+          "p99": -24.58623905186801,
+          "max": -32.459729285784675
+        },
+        "analytics_ms": {
+          "p50": 2.2157868920499535,
+          "p95": 3.275955912369044,
+          "p99": 1.3107855275065194,
+          "max": -18.09947174490968
+        },
+        "point_read_ms": {
+          "p50": 3.0140066235226026,
+          "p95": 3.6616968530756466,
+          "p99": -0.2810911498367319,
+          "max": -17.500125461959282
+        },
+        "freshness_ms": {
+          "p50": 1.0020917449044209,
+          "p95": 0.7147936982437653,
+          "p99": 1.218028096844459,
+          "max": -17.08130629219736
+        },
+        "operations_per_second": {
+          "value": -1.7805085750932759
+        },
+        "transactions_per_second": {
+          "value": 15.210031230872945
+        },
+        "rss_peak_mb": {
+          "value": -4.053601340033497
+        }
+      }
+    },
+    {
+      "pair": 2,
+      "gate": "PASS",
+      "candidate_change_percent": {
+        "transaction_ms": {
+          "p50": -14.718513063000561,
+          "p95": -14.098353110346284,
+          "p99": -8.23554082107253,
+          "max": -18.85411286063713
+        },
+        "analytics_ms": {
+          "p50": -1.8046185069387266,
+          "p95": -0.4179370353876166,
+          "p99": -0.606316976875354,
+          "max": 23.067914218197338
+        },
+        "point_read_ms": {
+          "p50": -3.0760104251760234,
+          "p95": -0.09752236654276825,
+          "p99": -0.14098189745046508,
+          "max": 29.855996530517626
+        },
+        "freshness_ms": {
+          "p50": 0.028643915214021654,
+          "p95": -2.758624871892845,
+          "p99": -5.686551722270061,
+          "max": 33.6424891213271
+        },
+        "operations_per_second": {
+          "value": 2.1693169861688233
+        },
+        "transactions_per_second": {
+          "value": 15.812706297996426
+        },
+        "rss_peak_mb": {
+          "value": 1.5694334158531387
+        }
+      }
+    }
+  ],
+  "limits": [
+    "RSS is reported, not independently reconstructed; no raw RSS time series was retained.",
+    "Percentiles are computed separately per run; samples are not pooled.",
+    "These local synchronous runs do not establish Lakebase parity or production capacity."
+  ]
+}

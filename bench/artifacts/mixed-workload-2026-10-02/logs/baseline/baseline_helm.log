@@ -1,0 +1,136 @@
+tools: helm=$XDG_CACHE_HOME/icegres-helm-tools/helm-v3.21.3-1ad6e68924fdf6fb0c7dcef8e9e1dfc0f36eaed6/helm (v3.21.3) kubeconform=$XDG_CACHE_HOME/icegres-helm-tools/kubeconform-v0.8.0-02374e583d700721f57300fae78e11acd27ee539/kubeconform (v0.8.0)
+       schemas=$XDG_CACHE_HOME/icegres-helm-tools/kubernetes-json-schema-5a65d88146aaabf1648f5a21fca28b6abf196f83
+ok  helm lint (defaults)
+ok  helm lint (ha)
+ok  helm lint (tail-dir)
+ok  helm lint (tail-quorum)
+ok  helm lint (readreplicas-tls-auth)
+ok  helm lint (flight-grpcweb)
+ok  golden matches (defaults)
+ok  golden matches (ha)
+ok  golden matches (tail-dir)
+ok  golden matches (tail-quorum)
+ok  golden matches (readreplicas-tls-auth)
+ok  golden matches (flight-grpcweb)
+ok  kubeconform defaults @ 1.31.0 (7 resources found in 1 file - Valid: 7, Invalid: 0, Errors: 0, Skipped: 0)
+ok  kubeconform defaults @ 1.34.0 (7 resources found in 1 file - Valid: 7, Invalid: 0, Errors: 0, Skipped: 0)
+ok  kubeconform ha @ 1.31.0 (13 resources found in 1 file - Valid: 13, Invalid: 0, Errors: 0, Skipped: 0)
+ok  kubeconform ha @ 1.34.0 (13 resources found in 1 file - Valid: 13, Invalid: 0, Errors: 0, Skipped: 0)
+ok  kubeconform tail-dir @ 1.31.0 (7 resources found in 1 file - Valid: 7, Invalid: 0, Errors: 0, Skipped: 0)
+ok  kubeconform tail-dir @ 1.34.0 (7 resources found in 1 file - Valid: 7, Invalid: 0, Errors: 0, Skipped: 0)
+ok  kubeconform tail-quorum @ 1.31.0 (10 resources found in 1 file - Valid: 10, Invalid: 0, Errors: 0, Skipped: 0)
+ok  kubeconform tail-quorum @ 1.34.0 (10 resources found in 1 file - Valid: 10, Invalid: 0, Errors: 0, Skipped: 0)
+ok  kubeconform readreplicas-tls-auth @ 1.31.0 (17 resources found in 1 file - Valid: 16, Invalid: 0, Errors: 0, Skipped: 1)
+ok  kubeconform readreplicas-tls-auth @ 1.34.0 (17 resources found in 1 file - Valid: 16, Invalid: 0, Errors: 0, Skipped: 1)
+ok  kubeconform flight-grpcweb @ 1.31.0 (13 resources found in 1 file - Valid: 13, Invalid: 0, Errors: 0, Skipped: 0)
+ok  kubeconform flight-grpcweb @ 1.34.0 (13 resources found in 1 file - Valid: 13, Invalid: 0, Errors: 0, Skipped: 0)
+ok  kubeconform self-check (corrupted manifest rejected)
+ok  runAsNonRoot on all 2 pod specs (defaults)
+ok  readOnlyRootFilesystem on all 2 containers (defaults)
+ok  nothing privileged (defaults)
+ok  no default-namespace hardcode (defaults)
+ok  every object namespaced (defaults)
+ok  compute probes wired to /health + /ready (defaults)
+ok  compute startupProbe present (defaults)
+ok  writer Service publishes not-ready addresses (defaults)
+ok  runAsNonRoot on all 3 pod specs (ha)
+ok  readOnlyRootFilesystem on all 3 containers (ha)
+ok  nothing privileged (ha)
+ok  no default-namespace hardcode (ha)
+ok  every object namespaced (ha)
+ok  compute probes wired to /health + /ready (ha)
+ok  compute startupProbe present (ha)
+ok  writer Service publishes not-ready addresses (ha)
+ok  runAsNonRoot on all 2 pod specs (tail-dir)
+ok  readOnlyRootFilesystem on all 2 containers (tail-dir)
+ok  nothing privileged (tail-dir)
+ok  no default-namespace hardcode (tail-dir)
+ok  every object namespaced (tail-dir)
+ok  compute probes wired to /health + /ready (tail-dir)
+ok  compute startupProbe present (tail-dir)
+ok  writer Service publishes not-ready addresses (tail-dir)
+ok  runAsNonRoot on all 3 pod specs (tail-quorum)
+ok  readOnlyRootFilesystem on all 3 containers (tail-quorum)
+ok  nothing privileged (tail-quorum)
+ok  no default-namespace hardcode (tail-quorum)
+ok  every object namespaced (tail-quorum)
+ok  compute probes wired to /health + /ready (tail-quorum)
+ok  compute startupProbe present (tail-quorum)
+ok  writer Service publishes not-ready addresses (tail-quorum)
+ok  runAsNonRoot on all 4 pod specs (readreplicas-tls-auth)
+ok  readOnlyRootFilesystem on all 4 containers (readreplicas-tls-auth)
+ok  nothing privileged (readreplicas-tls-auth)
+ok  no default-namespace hardcode (readreplicas-tls-auth)
+ok  every object namespaced (readreplicas-tls-auth)
+ok  compute probes wired to /health + /ready (readreplicas-tls-auth)
+ok  compute startupProbe present (readreplicas-tls-auth)
+ok  writer Service publishes not-ready addresses (readreplicas-tls-auth)
+ok  runAsNonRoot on all 3 pod specs (flight-grpcweb)
+ok  readOnlyRootFilesystem on all 3 containers (flight-grpcweb)
+ok  nothing privileged (flight-grpcweb)
+ok  no default-namespace hardcode (flight-grpcweb)
+ok  every object namespaced (flight-grpcweb)
+ok  compute probes wired to /health + /ready (flight-grpcweb)
+ok  compute startupProbe present (flight-grpcweb)
+ok  writer Service publishes not-ready addresses (flight-grpcweb)
+ok  defaults render no PodDisruptionBudget
+ok  defaults render no Role
+ok  defaults render no RoleBinding
+ok  defaults render no NetworkPolicy
+ok  defaults do not wire the scale hook
+ok  ha renders the dedicated lease trio
+ok  ha renders both PDBs (icegresd + lease trio)
+ok  icegresd PDB never blocks a leader eviction (maxUnavailable 100%)
+ok  lease trio PDB keeps minAvailable 2
+ok  icegresd preStop covers endpoint-removal propagation on eviction
+ok  ha lease trio anti-affinity is required
+ok  ha leadership readiness probe present
+ok  RBAC scoped to exactly the writer scale subresource, get+patch
+ok  RBAC has a single rule
+ok  no ClusterRole anywhere
+ok  ha+scaling mounts the token on icegresd only (1x true)
+ok  keeper trio rendered (tail-quorum)
+ok  keeper trio is exactly 3 (tail-quorum)
+ok  keeper anti-affinity required (tail-quorum)
+ok  keeper PDB minAvailable 2 (tail-quorum)
+ok  writer wired to the keeper quorum (tail-quorum)
+ok  quorum writer has startup headroom (tail-quorum)
+ok  keeper trio rendered (readreplicas-tls-auth)
+ok  keeper trio is exactly 3 (readreplicas-tls-auth)
+ok  keeper anti-affinity required (readreplicas-tls-auth)
+ok  keeper PDB minAvailable 2 (readreplicas-tls-auth)
+ok  writer wired to the keeper quorum (readreplicas-tls-auth)
+ok  quorum writer has startup headroom (readreplicas-tls-auth)
+ok  ha writer has startup headroom
+ok  tail-dir writer has the WAL PVC
+ok  read Deployment rendered
+ok  read replicas peer-tail the writer's tail API
+ok  read replicas carry no tail/buffer env
+ok  peer-tail auth wired (SCRAM computes)
+ok  read replicas run bounded-staleness freshness
+ok  stale-serve replicas' readiness is not catalog-gated
+ok  TLS terminates at the computes
+ok  session pooling disabled under SCRAM
+ok  NetworkPolicies rendered for all 4 components
+ok  writer pgwire ingress open to any peer when clientFrom is empty
+ok  writer tail API ingress stays release-pinned
+ok  ServiceMonitor rendered when gated on
+ok  flight Deployment rendered
+ok  flight gRPC-web enabled
+ok  flight CORS origin pinned
+ok  flight TLS terminates in-process
+ok  flight basic auth wired
+ok  flight carries no tail/buffer env
+ok  flight NetworkPolicy segments the client port
+ok  flight NetworkPolicy opens the health/metrics port
+ok  flight statement timeout wired
+ok  flight result-byte cap wired
+ok  flight result cap renders as an integer
+ok  flight concurrency cap wired
+ok  flight health/metrics port wired
+ok  flight read-only wired
+ok  flight Ingress rendered
+ok  flight Ingress speaks GRPCS to the TLS backend
+ok  flight Ingress host pinned
+ok  defaults render no flight objects
+---- tests/helm.sh: 133 passed, 0 failed

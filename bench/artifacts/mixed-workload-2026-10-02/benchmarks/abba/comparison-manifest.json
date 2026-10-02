@@ -1,0 +1,88 @@
+{
+  "prepared_at_unix_seconds": 1790957340.8202639,
+  "platform": "macOS-27.2-arm64-arm-64bit-Mach-O",
+  "order": [
+    "baseline-1",
+    "candidate-1",
+    "candidate-2",
+    "baseline-2"
+  ],
+  "rows": 20000,
+  "files": 10,
+  "transactions": 300,
+  "memory_mb_per_process": 1024,
+  "whole_run_timeout_seconds": 300,
+  "runner_sha256": {
+    "mixed_workload.py": "e52a38dd49edf0683ea4185d27a54a3d69d58aed91cbaea609b86f727550317c",
+    "run_status.py": "b15b502a9eda46bee9d8c66674b318a2bede09cdb20dfb21087ddafc8b24b121",
+    "check_metrics.py": "a8d01207c013058b5ec75022fb597ae375dff455c35f3263a81a61c59e8466c8"
+  },
+  "baseline": {
+    "path": "/private/tmp/icegres-baseline-fixed-01a0fc62/icegres",
+    "sha256": "f73d1ec11f533a1901036770b6b1101cf14ef4201167991aa952bc9a5d659888",
+    "version": "icegres 0.1.0 (714cbb2109bc-dirty 2026-10-02)",
+    "build_manifest": {
+      "recorded_at_utc": "2026-10-02T15:51:49.046180+00:00",
+      "source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7",
+      "source_tree": "7e12e279888dc0790c0260db99d7a7c7910ef8ee",
+      "tracked_working_tree_clean": true,
+      "untracked_paths": [
+        "docs/mixed-workload-review-2026-10-02.md",
+        "docs/mixed-workload-review-adjudication-2026-10-02.md",
+        "docs/mixed-workload-review-probes.patch"
+      ],
+      "command": "cargo build --release --locked --bins",
+      "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+      "cargo_lock_sha256": "c2001ddca65d63e45bfad511a65c652e3fe636c96bdd65e3960776ef95ced36f",
+      "binaries": {
+        "icegres": {
+          "sha256": "f73d1ec11f533a1901036770b6b1101cf14ef4201167991aa952bc9a5d659888",
+          "bytes": 120565056,
+          "version": "icegres 0.1.0 (714cbb2109bc-dirty 2026-10-02)"
+        },
+        "icegresd": {
+          "sha256": "32ef9933a9066acc44e9341152e58e635d40683948ec4c3ad269ef7ca18b5005",
+          "bytes": 6542160,
+          "version": "icegresd 0.1.0 (714cbb2109bc-dirty 2026-10-02)"
+        },
+        "icekeeperd": {
+          "sha256": "89dfe2033ff6d0007d6807329db975188df4a68361d16c0f9a6434526b2be6cd",
+          "bytes": 2666384,
+          "version": "icekeeperd 0.1.0 (714cbb2109bc-dirty 2026-10-02)"
+        }
+      }
+    }
+  },
+  "candidate": {
+    "path": "/private/tmp/icegres-candidate-fixed-01a0fc62/icegres",
+    "sha256": "3bd5e2d08b49e8c1dad7aaefdca488f20da1aae71aaf25db39c222d540ded46f",
+    "version": "icegres 0.1.0 (257faf3c2d8a 2026-10-02)",
+    "build_manifest": {
+      "recorded_at_utc": "2026-10-02T16:00:36.276882+00:00",
+      "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+      "source_tree": "2af00bc847a1d714897f6f8e8d8d426398ed956a",
+      "tracked_working_tree_clean": true,
+      "untracked_paths": [],
+      "command": "cargo build --release --locked --bins",
+      "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+      "cargo_lock_sha256": "c2001ddca65d63e45bfad511a65c652e3fe636c96bdd65e3960776ef95ced36f",
+      "binaries": {
+        "icegres": {
+          "sha256": "3bd5e2d08b49e8c1dad7aaefdca488f20da1aae71aaf25db39c222d540ded46f",
+          "bytes": 122900464,
+          "version": "icegres 0.1.0 (257faf3c2d8a 2026-10-02)"
+        },
+        "icegresd": {
+          "sha256": "3ee4428931b8b72ed8e1211fb018eb63df1dfba63bef17c848eace5d8819b04a",
+          "bytes": 6542192,
+          "version": "icegresd 0.1.0 (257faf3c2d8a 2026-10-02)"
+        },
+        "icekeeperd": {
+          "sha256": "27d222752e01501b9266846809d893e94b2abd73b3e57656ef50f5ef3957557a",
+          "bytes": 2768528,
+          "version": "icekeeperd 0.1.0 (257faf3c2d8a 2026-10-02)"
+        }
+      }
+    }
+  }
+}

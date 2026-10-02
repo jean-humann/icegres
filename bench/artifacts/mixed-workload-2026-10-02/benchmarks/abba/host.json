@@ -1,0 +1,29 @@
+{
+  "platform": "macOS-27.2-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "hw.memsize": "38654705664",
+  "hw.logicalcpu": "11",
+  "hw.model": "Mac15,6",
+  "docker_server": {
+    "ServerVersion": "29.4.0",
+    "NCPU": 11,
+    "MemTotal": 33672089600,
+    "OSType": "linux",
+    "Architecture": "aarch64",
+    "OperatingSystem": "OrbStack"
+  },
+  "fixture_images": {
+    "icegres-review-storage-01a0fc62": {
+      "tag": "rustfs/rustfs:1.0.0-alpha.91",
+      "image_id": "sha256:7a656323a621a2ddd312e3e29a3667dd486dc873a1eef8c0457c6983e26a856e"
+    },
+    "icegres-review-db-01a0fc62": {
+      "tag": "postgres:16-alpine",
+      "image_id": "sha256:ef738a34a8651d11b2bace81c55c7e2187f786b484add6c83070884340074368"
+    },
+    "icegres-review-catalog-01a0fc62": {
+      "tag": "quay.io/lakekeeper/catalog:v0.12.0",
+      "image_id": "sha256:eb13bfab06520716e8f2f91f2d98f8a1f5493b0f36b498c9f5954e6859e7f2f5"
+    }
+  }
+}

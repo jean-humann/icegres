@@ -1,0 +1,462 @@
+{
+  "schema": "icegres-release-evidence-v1",
+  "draft": false,
+  "baseline_source": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7",
+  "combined_source": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+  "baseline_counts": {
+    "rust_invocations": 477,
+    "rust_by_binary": {
+      "icegres": 384,
+      "icegresd": 55,
+      "icekeeperd": 38
+    },
+    "rust_failed": 0,
+    "rust_ignored": 0,
+    "safety_tests": 9,
+    "e2e_assertions": 295,
+    "secure_a8": {
+      "pass": 14,
+      "fail": 0,
+      "xfail": 2,
+      "skip": 0
+    },
+    "additional_verify_full_assertion": 1
+  },
+  "pending": [],
+  "gates": [
+    {
+      "name": "baseline_rust",
+      "cwd": "$WORKTREE/icegres",
+      "command": "ICEGRES_REQUIRE_LIVE_TESTS=1 ICEGRES_LIVE_TESTS=1 ICEGRES_TEST_PG_URL=postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test cargo test --release --locked",
+      "exit_code": 0,
+      "log": "logs/baseline/baseline_rust.log",
+      "original_log": "/tmp/icegres-first-final-tests.log",
+      "source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7",
+      "sha256": "452b34ce19df013f3f23423aa0b15e4b77c0c2ace52741c80a9b758a7b665aa5"
+    },
+    {
+      "name": "baseline_fmt",
+      "cwd": "$WORKTREE/icegres",
+      "command": "cargo fmt --all -- --check",
+      "exit_code": 0,
+      "log": "logs/baseline/baseline_fmt.log",
+      "original_log": "/tmp/icegres-first-final-fmt.log",
+      "source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "baseline_build",
+      "cwd": "$WORKTREE/icegres",
+      "command": "cargo build --release --locked --bins",
+      "exit_code": 0,
+      "log": "logs/baseline/baseline_build.log",
+      "original_log": "/tmp/icegres-first-final-build.log",
+      "source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7",
+      "sha256": "9309370bd2cd8c832db200a033a97619d1ae9351ddd0d72ee98e913ad001f9b5"
+    },
+    {
+      "name": "baseline_deny",
+      "cwd": "$WORKTREE/icegres",
+      "command": "cargo deny check",
+      "exit_code": 0,
+      "log": "logs/baseline/baseline_deny.log",
+      "original_log": "/tmp/icegres-first-final-deny.log",
+      "source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7",
+      "sha256": "f1a0fca39d4280363937aabd77783990ea6480bd9ca257816de3b68fc8efa845"
+    },
+    {
+      "name": "baseline_safety",
+      "cwd": "$WORKTREE",
+      "command": "ICEGRES_BIN=/tmp/icegres-baseline-fixed-01a0fc62/icegres PYTHONUNBUFFERED=1 /tmp/icegres-review-venv-01a0fc62/bin/python icegres/tests/safety_regressions.py",
+      "exit_code": 0,
+      "log": "logs/baseline/baseline_safety.log",
+      "original_log": "/tmp/icegres-first-final-safety.log",
+      "source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7",
+      "sha256": "18013080ccd05faa747c799da4bc169e005ee557f2e2533888b22e8fada9cf73"
+    },
+    {
+      "name": "baseline_e2e",
+      "cwd": "$WORKTREE",
+      "command": "PATH=/tmp/icegres-review-venv-01a0fc62/bin:$PATH ICEGRES_E2E_BIN_DIR=/tmp/icegres-baseline-fixed-01a0fc62 ICEGRES_FLIGHT_DBAPI_PYTHON=/tmp/icegres-flight-dbapi-venv-01a0fc62/bin/python ICEGRES_E2E_EXTERNAL_STACK=1 PGPASSWORD=lakekeeper bash icegres/tests/e2e.sh",
+      "exit_code": 0,
+      "log": "logs/baseline/baseline_e2e.log",
+      "original_log": "/tmp/icegres-first-final-e2e.log",
+      "source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7",
+      "sha256": "66d8b86496a281e130de05dd14554a725df56fd83b333c72919718e1cc8109e4"
+    },
+    {
+      "name": "baseline_helm",
+      "cwd": "$WORKTREE",
+      "command": "bash tests/helm.sh",
+      "exit_code": 0,
+      "log": "logs/baseline/baseline_helm.log",
+      "original_log": "/tmp/icegres-first-final-helm.log",
+      "source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7",
+      "sha256": "e69f6377b4b99656eb21360a4fc9111d84365cac3b6a8f9bb3da4176c1d927bb"
+    },
+    {
+      "name": "browser_gate_unit",
+      "cwd": "$WORKTREE",
+      "command": "python3 -m unittest discover -s tests -p 'test_browser_gate.py'",
+      "exit_code": 0,
+      "log": "logs/shared/browser_gate_unit.log",
+      "original_log": "/tmp/icegres-first-final-browser-gate-tests.log",
+      "source_commit": null,
+      "sha256": "64c0d05846a892805230c3c008d74072cc915ae42176d6cb416f1a2e82ed2e76"
+    },
+    {
+      "name": "benchmark_unit",
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "python3 -m unittest discover -s tests -p 'test_bench_metrics.py'",
+      "exit_code": 0,
+      "log": "logs/shared/benchmark_unit.log",
+      "original_log": "/tmp/icegres-stack-final-bench-tests.log",
+      "source_commit": null,
+      "sha256": "a54fe25ee286c934770ad6d1f3c457ccced7ebd5e84c1bda00a2eb85736b439c"
+    },
+    {
+      "name": "stack_history",
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "bash scripts/verify-history.sh",
+      "exit_code": 0,
+      "log": "logs/shared/stack_history.log",
+      "original_log": "/tmp/icegres-stack-final-history.log",
+      "source_commit": null,
+      "sha256": "79047bc6c8822eeb6b863afb4823454f00c13ef554583fe6dd80cc1f506fb6f9"
+    },
+    {
+      "name": "baseline_secure_orm",
+      "command": "/tmp/icegres-review-venv-01a0fc62/bin/python /tmp/icegres-run-revised-orm.py",
+      "cwd": "$WORKTREE",
+      "exit_code": 0,
+      "reported_result": "passed",
+      "command_record_status": "confirmed by executing owner",
+      "original_log": "/tmp/icegres-first-final-orm.log",
+      "log": "logs/baseline/baseline_secure_orm.log",
+      "sha256": "9c05e1d963374f64349d8ebdb5160193e12d5b8ea2c382212be84098c503bfdd",
+      "source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7",
+      "command_script": "commands/secure_orm_runner.py",
+      "command_script_sha256": "f3bf95a3a4708bf282ce4d2d7f3cfcdac46adfff56ddb380ed78e479058ede57",
+      "assertions": {
+        "probe_pass": 14,
+        "probe_fail": 0,
+        "probe_xfail": 2,
+        "probe_skip": 0,
+        "additional_verify_full": 1
+      }
+    },
+    {
+      "name": "baseline_clippy",
+      "command": "cargo clippy --release --locked --all-targets -- -D warnings",
+      "cwd": "$WORKTREE/icegres",
+      "exit_code": 0,
+      "reported_result": "passed",
+      "command_record_status": "confirmed by executing owner",
+      "original_log": "/tmp/icegres-first-generation-clippy.log",
+      "log": "logs/baseline/baseline_clippy.log",
+      "sha256": "9b5ab98af53aab883e1ae1df25b98c51492ab1f6442be58f08d0d83ca2ca7216",
+      "source_head_during_execution": "7567c48",
+      "tracked_working_tree_clean_during_execution": false,
+      "final_source_mapping": "Owner confirms the compiled cache.rs and cache_drop_tests.rs bytes were subsequently committed as8803ae6 and714cbb2. Other Rust source was unchanged.",
+      "validated_source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7"
+    },
+    {
+      "name": "a8_matcher_unit",
+      "command": "/tmp/icegres-review-venv-01a0fc62/bin/python -m unittest discover -s bench/clients -p test_a8_orm_probe.py -v > /tmp/icegres-a8-harness-tests-final.log 2>&1",
+      "cwd": "$WORKTREE",
+      "exit_code": 0,
+      "reported_result": "passed",
+      "command_record_status": "confirmed by executing owner",
+      "original_log": "/tmp/icegres-a8-harness-tests-final.log",
+      "log": "logs/shared/a8_matcher_unit.log",
+      "sha256": "423a40c59a3db3d8bc5b4ccdb94e5e8960dd44ec39ca199881b56595a6c007eb",
+      "source_commit": "714cbb2109bcf33e18595ab32ac8ace7a4b01ed7"
+    },
+    {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "bash tests/helm.sh",
+      "exit_code": 0,
+      "name": "combined_helm",
+      "original_log": "/tmp/icegres-stack-final-helm.log",
+      "log": "logs/combined/combined_helm.log",
+      "sha256": "6f48180f00789f96d47728d1d7239a9a380243aa4c6ca402cf3274165fc4e1d0",
+      "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+      "observed_assertions": {
+        "passed": 184,
+        "failed": 0
+      },
+      "schema_versions": [
+        "1.31.0",
+        "1.34.0"
+      ],
+      "schema_archive_commit": "5a65d88146aaabf1648f5a21fca28b6abf196f83",
+      "excluded_resource": "ServiceMonitor"
+    },
+    {
+      "name": "combined_tests",
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62/icegres",
+      "environment": {
+        "CARGO_TARGET_DIR": "$WORKTREE/icegres/target",
+        "ICEGRES_REQUIRE_LIVE_TESTS": "1",
+        "ICEGRES_LIVE_TESTS": "1",
+        "ICEGRES_TEST_PG_URL": "postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test"
+      },
+      "command": "cargo test --release --locked",
+      "exit_code": 0,
+      "log": "logs/combined/combined_tests.log",
+      "original_log": "/tmp/icegres-stack-final-tests.log",
+      "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+      "sha256": "b2978b539487d5b140107a35bc5aeecfb48d72dfc416ad7f13d3b5b06cd80842"
+    },
+    {
+      "name": "combined_fmt",
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62/icegres",
+      "environment": {
+        "CARGO_TARGET_DIR": "$WORKTREE/icegres/target",
+        "ICEGRES_REQUIRE_LIVE_TESTS": "1",
+        "ICEGRES_LIVE_TESTS": "1",
+        "ICEGRES_TEST_PG_URL": "postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test"
+      },
+      "command": "cargo fmt --all -- --check",
+      "exit_code": 0,
+      "log": "logs/combined/combined_fmt.log",
+      "original_log": "/tmp/icegres-stack-final-fmt.log",
+      "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "combined_build",
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62/icegres",
+      "environment": {
+        "CARGO_TARGET_DIR": "$WORKTREE/icegres/target",
+        "ICEGRES_REQUIRE_LIVE_TESTS": "1",
+        "ICEGRES_LIVE_TESTS": "1",
+        "ICEGRES_TEST_PG_URL": "postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test"
+      },
+      "command": "cargo build --release --locked --bins",
+      "exit_code": 0,
+      "log": "logs/combined/combined_build.log",
+      "original_log": "/tmp/icegres-stack-final-build.log",
+      "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+      "sha256": "a7bdb12655e5db94b5a1fdcd788a759571b45451388609831f1d6b32fed93322"
+    },
+    {
+      "name": "combined_clippy",
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62/icegres",
+      "environment": {
+        "CARGO_TARGET_DIR": "$WORKTREE/icegres/target",
+        "ICEGRES_REQUIRE_LIVE_TESTS": "1",
+        "ICEGRES_LIVE_TESTS": "1",
+        "ICEGRES_TEST_PG_URL": "postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test"
+      },
+      "command": "cargo clippy --release --locked --all-targets -- -D warnings",
+      "exit_code": 0,
+      "log": "logs/combined/combined_clippy.log",
+      "original_log": "/tmp/icegres-stack-final-clippy.log",
+      "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+      "sha256": "dabbd403d73fc608dbd5c6c71a98174985fb440a1c5a32f50a81f3ae925768ec"
+    },
+    {
+      "name": "combined_oss-clippy",
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62/icegres",
+      "environment": {
+        "CARGO_TARGET_DIR": "$WORKTREE/icegres/target",
+        "ICEGRES_REQUIRE_LIVE_TESTS": "1",
+        "ICEGRES_LIVE_TESTS": "1",
+        "ICEGRES_TEST_PG_URL": "postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test"
+      },
+      "command": "cargo clippy --release --locked --all-targets --no-default-features -- -D warnings",
+      "exit_code": 0,
+      "log": "logs/combined/combined_oss-clippy.log",
+      "original_log": "/tmp/icegres-stack-final-oss-clippy.log",
+      "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+      "sha256": "655f1fbc8b20a880d617974f0d1549f5adcf0667024259de73404d057bbde333"
+    },
+    {
+      "name": "combined_safety",
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "ICEGRES_BIN=/tmp/icegres-candidate-fixed-01a0fc62/icegres PYTHONUNBUFFERED=1 /tmp/icegres-review-venv-01a0fc62/bin/python icegres/tests/safety_regressions.py",
+      "exit_code": 0,
+      "log": "logs/combined/combined_safety.log",
+      "original_log": "/tmp/icegres-stack-final-safety.log",
+      "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+      "sha256": "bf2c22cea8d334804e065b2a62ae1d469719a89d22397645f3200af16d95ca04"
+    },
+    {
+      "name": "combined_e2e",
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "PATH=/tmp/icegres-review-venv-01a0fc62/bin:$PATH ICEGRES_E2E_BIN_DIR=/tmp/icegres-candidate-fixed-01a0fc62 ICEGRES_FLIGHT_DBAPI_PYTHON=/tmp/icegres-flight-dbapi-venv-01a0fc62/bin/python ICEGRES_E2E_EXTERNAL_STACK=1 PGPASSWORD=lakekeeper bash icegres/tests/e2e.sh",
+      "exit_code": 0,
+      "log": "logs/combined/combined_e2e.log",
+      "original_log": "/tmp/icegres-stack-final-e2e.log",
+      "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+      "sha256": "9c98c29d0118f963849423a1da36c0a97e3474a06f3ba1f10bd71919d2b2b358"
+    },
+    {
+      "name": "combined_tail",
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "BIN=/tmp/icegres-candidate-fixed-01a0fc62/icegres ICEKEEPERD=/tmp/icegres-candidate-fixed-01a0fc62/icekeeperd bash icegres/tests/tail_durability.sh",
+      "exit_code": 0,
+      "log": "logs/combined/combined_tail.log",
+      "original_log": "/tmp/icegres-stack-final-tail.log",
+      "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+      "sha256": "f99c6a4f13c544fb635478e82eaecdc3f9f5df8349f03f7bfac791af310c5460"
+    },
+    {
+      "name": "combined_browser",
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "python3 /tmp/icegres-run-final-browser.py",
+      "orchestration_script": "/tmp/icegres-run-final-browser.py",
+      "exit_code": 0,
+      "log": "logs/combined/combined_browser.log",
+      "original_log": "/tmp/icegres-stack-final-browser.log",
+      "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+      "sha256": "9aa9b81370b2e0f51060dc8619a3d8f3afcd4c5c3f874dd1230045b599308b8d",
+      "command_script": "commands/browser_runner.py",
+      "command_script_sha256": "23332b73863aed2ecf2f34b7f5a55788ff43a407923c3993df63f4de6c45360b"
+    }
+  ],
+  "client_coverage_limits": {
+    "odbc": "not installed; untested",
+    "dotnet": "SDK not installed; untested",
+    "named_cursors": "A8 known SQLSTATE/message rejection",
+    "extended_transaction_select": "A8 and JDBC check0A000; ADBC rendered known server message with broader matcher",
+    "adbc_postgresql_ingest": "preflight column-resolution error; COPY rejection unvalidated",
+    "flight_ingest": "successful distinct path;5000-row append and100-row single-commit check"
+  },
+  "combined_counts": {
+    "rust_invocations": 523,
+    "rust_by_binary": {
+      "icegres": 412,
+      "icegresd": 64,
+      "icekeeperd": 47
+    },
+    "rust_failed": 0,
+    "rust_ignored": 0,
+    "safety_tests": 9,
+    "e2e_assertions": 295,
+    "tail_durability_assertions": 71,
+    "browser_javascript_tests": 14,
+    "browser_skips": 0,
+    "browser_chrome_lanes": 4,
+    "helm_assertions": 184,
+    "helm_failed": 0
+  },
+  "controlled_regressions": [
+    {
+      "name": "catalog-generation-negative",
+      "expected_exit_code": 101,
+      "observed_exit_code": 101,
+      "exit_code_source": "executing owner record and retained test output",
+      "log": "logs/controls/catalog-generation-negative.log",
+      "sha256": "cd2b0853fb6fd20aa3854b39e86e7f53742568b0608d295c47226078c28650af",
+      "cwd": "$WORKTREE/icegres",
+      "command": "cargo test --release --locked --bin icegres -- registration_generation_ missing_provider_rejects_insert_before_and_after_delegate_planning",
+      "control": "Temporarily disable three registration-generation guards and two insert-plan presence checks; restore exact saved source after expected failure"
+    },
+    {
+      "name": "catalog-generation-restored",
+      "expected_exit_code": 0,
+      "observed_exit_code": 0,
+      "exit_code_source": "executing owner record and retained test output",
+      "log": "logs/controls/catalog-generation-restored.log",
+      "sha256": "06a81a63e1ef5b5609f5622c00988204166fdf71588b6a0012998073f3b641e4"
+    },
+    {
+      "name": "iceberg-notification-negative",
+      "expected_exit_code": 101,
+      "observed_exit_code": 101,
+      "exit_code_source": "executing owner record and retained test output",
+      "log": "logs/controls/iceberg-notification-negative.log",
+      "sha256": "96a6ae25d7dc0d4b984094f7c3071c57ae6b60c776b90751b7f249cb98a95284",
+      "cwd": "$WORKTREE/icegres",
+      "command": "CARGO_TARGET_DIR=$WORKTREE/icegres/target cargo test --release --locked --manifest-path /tmp/iceberg-notify-red-01a0fc62/Cargo.toml --lib lost_wakeup",
+      "control": "Separate upstream 0.9.1 source copy with original notification ordering restored"
+    },
+    {
+      "name": "iceberg-notification-restored",
+      "expected_exit_code": 0,
+      "observed_exit_code": 0,
+      "exit_code_source": "executing owner record and retained test output",
+      "log": "logs/controls/iceberg-notification-restored.log",
+      "sha256": "6e8f5d532f5ba529ea02e25d2cfe3083904ffb40feaee1445a9030eb6b391c27"
+    }
+  ],
+  "independent_audit": {
+    "command": "python3 commands/audit_samples.py",
+    "cwd": "evidence directory",
+    "exit_code": 0,
+    "result": "benchmarks/independent-audit.json",
+    "script": "commands/audit_samples.py",
+    "scope": [
+      "original ABBA payload hashes",
+      "raw finite sample counts, nearest-rank percentiles and maxima",
+      "transaction and mixed-operation throughput",
+      "progress checkpoints and samples",
+      "workload/environment parity",
+      "both unchanged comparison thresholds"
+    ],
+    "limits": [
+      "RSS has no retained raw series",
+      "official source comparisons are documentation claims, not measured vendor parity"
+    ]
+  },
+  "benchmarks": {
+    "order": [
+      "baseline-1",
+      "candidate-1",
+      "candidate-2",
+      "baseline-2"
+    ],
+    "runs": 4,
+    "transactions_per_run": 300,
+    "fixture_version": 2,
+    "errors": 0,
+    "correctness": true,
+    "pair_gates": [
+      "PASS",
+      "PASS"
+    ],
+    "data": "benchmarks/abba",
+    "original_checksum_manifest": "benchmarks/abba/SHA256SUMS.json",
+    "owner_report": "benchmarks/abba/report.md",
+    "independent_report": "benchmarks/independent-audit.json",
+    "primary_key_enforcement": false,
+    "durability": "synchronous",
+    "quiet_window": "No builds or other owned live gates; ordinary workstation processes remained active",
+    "execution": {
+      "argv": [
+        "bash",
+        "/tmp/icegres-mixed-v2-abba.sh",
+        "/tmp/icegres-baseline-fixed-01a0fc62/icegres",
+        "/tmp/icegres-candidate-fixed-01a0fc62/icegres",
+        "/tmp/icegres-mixed-final-abba-01a0fc62"
+      ],
+      "cwd": "$WORKTREE",
+      "exit_code": 0,
+      "record_source": "Executing owner observed completion of exec session 48086; this was the final command after a process/binary preflight in the same shell",
+      "retained_script": "benchmarks/abba/executed-abba.sh",
+      "retries": 0
+    }
+  },
+  "review": {
+    "date": "2026-10-02",
+    "verdict": "No remaining material review blocker in the final implementation and evidence within documented bounds",
+    "pr_bodies": {
+      "first": "4f60a689187e5adf8223a42f54695cf3af85e78c6aeff2477c86fef6872e90e1",
+      "budget": "e7fbd1695fe2def8fac9c6cff7f7f3084b73c6c47d7779d509cdfaff119ddfcd",
+      "streaming": "5b15c0c49d21eaf069858a72f3ee77c13ccd3f78b2613dcbbc77f4b389a2cdf7",
+      "resilience": "cf0566c1568b77b8f091c18361e385ed367384abf5550744cfa61aedc4147d8b",
+      "bench": "f56c2abb3316880fed247e5da91642b53ff0d062645d9aefb408ad5aac31c71d"
+    },
+    "method": "Independent adversarial source reviews, judge adjudication, real-Parquet and live protocol regressions, deterministic negative controls, and independent raw benchmark recomputation",
+    "unvalidated": [
+      "Database-wide transaction snapshots",
+      "Production capacity and Lakebase performance comparison",
+      "Supervised mutation completion after external cancellation",
+      "Quorum peer TLS and actual multi-zone failure behavior",
+      "ODBC and .NET",
+      "ADBC PostgreSQL COPY path after metadata preflight"
+    ]
+  }
+}

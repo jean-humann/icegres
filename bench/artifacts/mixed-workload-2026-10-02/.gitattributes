@@ -1,0 +1,4 @@
+# Raw evidence is retained for audit; keep prose reports visible in reviews.
+*.json linguist-generated=true
+*.jsonl linguist-generated=true
+*.log linguist-generated=true whitespace=-blank-at-eof

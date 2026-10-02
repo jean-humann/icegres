@@ -1,0 +1,156 @@
+{
+  "source": "Root tool executions, recorded after successful completion; service passwords are isolated local fixture credentials.",
+  "completed": {
+    "baseline_rust": {
+      "cwd": "$WORKTREE/icegres",
+      "command": "ICEGRES_REQUIRE_LIVE_TESTS=1 ICEGRES_LIVE_TESTS=1 ICEGRES_TEST_PG_URL=postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test cargo test --release --locked",
+      "exit_code": 0,
+      "log": "/tmp/icegres-first-final-tests.log"
+    },
+    "baseline_fmt": {
+      "cwd": "$WORKTREE/icegres",
+      "command": "cargo fmt --all -- --check",
+      "exit_code": 0,
+      "log": "/tmp/icegres-first-final-fmt.log"
+    },
+    "baseline_build": {
+      "cwd": "$WORKTREE/icegres",
+      "command": "cargo build --release --locked --bins",
+      "exit_code": 0,
+      "log": "/tmp/icegres-first-final-build.log"
+    },
+    "baseline_deny": {
+      "cwd": "$WORKTREE/icegres",
+      "command": "cargo deny check",
+      "exit_code": 0,
+      "log": "/tmp/icegres-first-final-deny.log"
+    },
+    "baseline_safety": {
+      "cwd": "$WORKTREE",
+      "command": "ICEGRES_BIN=/tmp/icegres-baseline-fixed-01a0fc62/icegres PYTHONUNBUFFERED=1 /tmp/icegres-review-venv-01a0fc62/bin/python icegres/tests/safety_regressions.py",
+      "exit_code": 0,
+      "log": "/tmp/icegres-first-final-safety.log"
+    },
+    "baseline_e2e": {
+      "cwd": "$WORKTREE",
+      "command": "PATH=/tmp/icegres-review-venv-01a0fc62/bin:$PATH ICEGRES_E2E_BIN_DIR=/tmp/icegres-baseline-fixed-01a0fc62 ICEGRES_FLIGHT_DBAPI_PYTHON=/tmp/icegres-flight-dbapi-venv-01a0fc62/bin/python ICEGRES_E2E_EXTERNAL_STACK=1 PGPASSWORD=lakekeeper bash icegres/tests/e2e.sh",
+      "exit_code": 0,
+      "log": "/tmp/icegres-first-final-e2e.log"
+    },
+    "baseline_helm": {
+      "cwd": "$WORKTREE",
+      "command": "bash tests/helm.sh",
+      "exit_code": 0,
+      "log": "/tmp/icegres-first-final-helm.log"
+    },
+    "browser_gate_unit": {
+      "cwd": "$WORKTREE",
+      "command": "python3 -m unittest discover -s tests -p 'test_browser_gate.py'",
+      "exit_code": 0,
+      "log": "/tmp/icegres-first-final-browser-gate-tests.log"
+    },
+    "benchmark_unit": {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "python3 -m unittest discover -s tests -p 'test_bench_metrics.py'",
+      "exit_code": 0,
+      "log": "/tmp/icegres-stack-final-bench-tests.log"
+    },
+    "stack_history": {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "bash scripts/verify-history.sh",
+      "exit_code": 0,
+      "log": "/tmp/icegres-stack-final-history.log"
+    },
+    "combined_tests": {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62/icegres",
+      "environment": {
+        "CARGO_TARGET_DIR": "$WORKTREE/icegres/target",
+        "ICEGRES_REQUIRE_LIVE_TESTS": "1",
+        "ICEGRES_LIVE_TESTS": "1",
+        "ICEGRES_TEST_PG_URL": "postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test"
+      },
+      "command": "cargo test --release --locked",
+      "exit_code": 0,
+      "log": "/tmp/icegres-stack-final-tests.log"
+    },
+    "combined_fmt": {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62/icegres",
+      "environment": {
+        "CARGO_TARGET_DIR": "$WORKTREE/icegres/target",
+        "ICEGRES_REQUIRE_LIVE_TESTS": "1",
+        "ICEGRES_LIVE_TESTS": "1",
+        "ICEGRES_TEST_PG_URL": "postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test"
+      },
+      "command": "cargo fmt --all -- --check",
+      "exit_code": 0,
+      "log": "/tmp/icegres-stack-final-fmt.log"
+    },
+    "combined_build": {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62/icegres",
+      "environment": {
+        "CARGO_TARGET_DIR": "$WORKTREE/icegres/target",
+        "ICEGRES_REQUIRE_LIVE_TESTS": "1",
+        "ICEGRES_LIVE_TESTS": "1",
+        "ICEGRES_TEST_PG_URL": "postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test"
+      },
+      "command": "cargo build --release --locked --bins",
+      "exit_code": 0,
+      "log": "/tmp/icegres-stack-final-build.log"
+    },
+    "combined_clippy": {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62/icegres",
+      "environment": {
+        "CARGO_TARGET_DIR": "$WORKTREE/icegres/target",
+        "ICEGRES_REQUIRE_LIVE_TESTS": "1",
+        "ICEGRES_LIVE_TESTS": "1",
+        "ICEGRES_TEST_PG_URL": "postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test"
+      },
+      "command": "cargo clippy --release --locked --all-targets -- -D warnings",
+      "exit_code": 0,
+      "log": "/tmp/icegres-stack-final-clippy.log"
+    },
+    "combined_oss-clippy": {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62/icegres",
+      "environment": {
+        "CARGO_TARGET_DIR": "$WORKTREE/icegres/target",
+        "ICEGRES_REQUIRE_LIVE_TESTS": "1",
+        "ICEGRES_LIVE_TESTS": "1",
+        "ICEGRES_TEST_PG_URL": "postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test"
+      },
+      "command": "cargo clippy --release --locked --all-targets --no-default-features -- -D warnings",
+      "exit_code": 0,
+      "log": "/tmp/icegres-stack-final-oss-clippy.log"
+    },
+    "combined_safety": {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "ICEGRES_BIN=/tmp/icegres-candidate-fixed-01a0fc62/icegres PYTHONUNBUFFERED=1 /tmp/icegres-review-venv-01a0fc62/bin/python icegres/tests/safety_regressions.py",
+      "exit_code": 0,
+      "log": "/tmp/icegres-stack-final-safety.log"
+    },
+    "combined_e2e": {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "PATH=/tmp/icegres-review-venv-01a0fc62/bin:$PATH ICEGRES_E2E_BIN_DIR=/tmp/icegres-candidate-fixed-01a0fc62 ICEGRES_FLIGHT_DBAPI_PYTHON=/tmp/icegres-flight-dbapi-venv-01a0fc62/bin/python ICEGRES_E2E_EXTERNAL_STACK=1 PGPASSWORD=lakekeeper bash icegres/tests/e2e.sh",
+      "exit_code": 0,
+      "log": "/tmp/icegres-stack-final-e2e.log"
+    },
+    "combined_tail": {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "BIN=/tmp/icegres-candidate-fixed-01a0fc62/icegres ICEKEEPERD=/tmp/icegres-candidate-fixed-01a0fc62/icekeeperd bash icegres/tests/tail_durability.sh",
+      "exit_code": 0,
+      "log": "/tmp/icegres-stack-final-tail.log"
+    },
+    "combined_browser": {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "python3 /tmp/icegres-run-final-browser.py",
+      "orchestration_script": "/tmp/icegres-run-final-browser.py",
+      "exit_code": 0,
+      "log": "/tmp/icegres-stack-final-browser.log"
+    },
+    "combined_helm": {
+      "cwd": "/tmp/icegres-mixed-gate-01a0fc62",
+      "command": "bash tests/helm.sh",
+      "exit_code": 0,
+      "log": "/tmp/icegres-stack-final-helm.log"
+    }
+  }
+}

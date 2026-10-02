@@ -1,0 +1,106 @@
+[1;34m==>[0m checking lakehouse stack
+[1;32mPASS[0m stack healthy (prefix 8db5c20c-be64-11f1-a626-c756fa5eb600), binary /tmp/icegres-candidate-fixed-01a0fc62/icegres, port :5456 free
+[1;34m==>[0m (1) --tail-dir without --write-buffer-ms fails loudly
+[1;32mPASS[0m --tail-dir without buffered writes refused at boot (exit 1)
+[1;34m==>[0m (1b) --tail-url without --write-buffer-ms fails loudly
+[1;32mPASS[0m --tail-url without buffered writes refused at boot (exit 1)
+[1;34m==>[0m (1c) --tail-dir and --tail-url together are refused (one process, ONE tail)
+[1;32mPASS[0m --tail-dir + --tail-url refused at boot (exit 2)
+[1;34m==>[0m (1d) --tail-quorum without --write-buffer-ms fails loudly
+[1;32mPASS[0m --tail-quorum without buffered writes refused at boot (exit 1)
+[1;34m==>[0m (1e) --tail-quorum and --tail-dir together are refused (one process, ONE tail)
+[1;32mPASS[0m --tail-quorum + --tail-dir refused at boot (exit 2)
+[1;34m==>[0m (2) tailed server: acked rows survive an unclean kill
+[1;32mPASS[0m startup WARN announces the durable-tail variant
+[1;32mPASS[0m acked rows readable via the union view (buffered, uncommitted) (== 3)
+[1;32mPASS[0m tail segments exist on disk before the kill
+icegres/tests/tail_durability.sh: line 388:   500 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m ALL acked rows present after kill -9 + tail replay (== 3)
+[1;32mPASS[0m unclean kill lost NOTHING with --tail-dir
+[1;34m==>[0m (3) flush + watermark: exactly-once across a second crash
+[1;32mPASS[0m rows COMMITTED by the fence-forced flush (== 3)
+icegres/tests/tail_durability.sh: line 407:   519 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m no double-apply after commit + crash (watermark honored) (== 3)
+[1;32mPASS[0m exactly-once held across commit -> kill -9 -> replay
+[1;34m==>[0m (4) seq floor: a post-flush restart + new inserts survive the next crash
+[1;32mPASS[0m both generations readable pre-kill (union view) (== 6)
+icegres/tests/tail_durability.sh: line 430:   540 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m BOTH generations present after the second crash (== 6)
+[1;32mPASS[0m post-restart sequences cleared the persisted watermark (no silent drop)
+[1;32mPASS[0m second generation COMMITTED by the fence-forced flush (== 6)
+[1;34m==>[0m (5) contrast: no --tail-dir = the documented loss window is real
+[1;32mPASS[0m untailed acked rows readable pre-kill (union view) (== 9)
+icegres/tests/tail_durability.sh: line 452:   587 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m untailed acked rows LOST after kill -9 (unchanged trade-off) (== 6)
+[1;32mPASS[0m without --tail-dir the unclean-kill loss window is unchanged
+[1;34m==>[0m (6) postgres tail: acked rows survive an unclean kill
+[1;32mPASS[0m startup WARN announces the Postgres tail backend (node-loss durability class)
+[1;32mPASS[0m acked rows readable via the union view (buffered, uncommitted) (== 3)
+[1;32mPASS[0m frames durable in the tail DATABASE before the kill (== 3)
+icegres/tests/tail_durability.sh: line 483:   627 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m ALL acked rows present after kill -9 + pg-tail replay (== 3)
+[1;32mPASS[0m unclean kill lost NOTHING with --tail-url
+[1;34m==>[0m (7) pg tail: flush + watermark = exactly-once across a second crash
+[1;32mPASS[0m rows COMMITTED by the fence-forced flush (== 3)
+[1;32mPASS[0m watermark sidecar row records the covered seq (== 3)
+[1;32mPASS[0m covered frames truncated from the tail database (== 0)
+icegres/tests/tail_durability.sh: line 504:   647 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m no double-apply after commit + crash (watermark honored) (== 3)
+[1;32mPASS[0m exactly-once held across commit -> kill -9 -> replay (pg tail)
+[1;34m==>[0m (8) pg tail seq floor: post-flush restart + new inserts survive a crash
+[1;32mPASS[0m both generations readable pre-kill (union view) (== 6)
+icegres/tests/tail_durability.sh: line 523:   675 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m BOTH generations present after the second crash (== 6)
+[1;32mPASS[0m post-restart sequences cleared the persisted watermark (pg tail)
+[1;32mPASS[0m second generation COMMITTED by the fence-forced flush (== 6)
+[1;34m==>[0m (9) keyed tail: UPDATE/DELETE ack from the tail and survive kill -9
+[1;32mPASS[0m seed committed (one snapshot) (== 1)
+[1;32mPASS[0m keyed UPDATE answers the standard tag (== UPDATE1)
+[1;32mPASS[0m keyed UPDATE made NO snapshot (acked from the tail) (== 1)
+[1;32mPASS[0m union read sees the updated value mid-window (== after)
+icegres/tests/tail_durability.sh: line 585:   712 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m UPDATED value survives kill -9 + replay, exactly once (== after|1)
+[1;32mPASS[0m flush committed the update as ONE snapshot (== 2)
+[1;32mPASS[0m committed value is the update, exactly once (== after|1)
+[1;32mPASS[0m keyed UPDATE: tail-acked, crash-safe, exactly-once
+[1;32mPASS[0m keyed DELETE answers the standard tag (== DELETE1)
+[1;32mPASS[0m keyed DELETE made NO snapshot (== 2)
+[1;32mPASS[0m union read hides the deleted row mid-window (== 0)
+icegres/tests/tail_durability.sh: line 603:   738 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m deleted row STAYS gone after kill -9 + replay (== 0)
+[1;32mPASS[0m flush committed the delete (== 3)
+[1;32mPASS[0m row gone from the lake (== 0)
+[1;32mPASS[0m keyed DELETE: tail-acked, crash-safe, exactly-once
+[1;32mPASS[0m table WITHOUT the property commits synchronously (fence path) (== 3)
+[1;32mPASS[0m keyed routing is opt-in: no property = unchanged synchronous UPDATE
+[1;34m==>[0m (10) quorum tail: 3 icekeeperd acceptors + --tail-quorum
+[1;32mPASS[0m 3 icekeeperd acceptors up on 5471 5472 5473
+[1;32mPASS[0m startup WARN announces the quorum tail (consensus durability class)
+[1;34m==>[0m (10a) quorum tail: acked rows survive an unclean COMPUTE kill
+[1;32mPASS[0m acked rows readable via the union view (buffered, uncommitted) (== 3)
+[1;32mPASS[0m acceptor log segments exist on disk before the kill
+icegres/tests/tail_durability.sh: line 662:   849 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m ALL acked rows present after kill -9 + quorum replay (== 3)
+[1;32mPASS[0m unclean COMPUTE kill lost NOTHING with --tail-quorum
+[1;34m==>[0m (10b) quorum tail: writes continue after an unclean ACCEPTOR kill (2/3)
+icegres/tests/tail_durability.sh: line 672:   828 Killed: 9                  "$KBIN" serve --host 127.0.0.1 --port "$port" --data-dir "$KEEPER_BASE-$n" --node-id "$n" >> "$KEEPER_BASE-$n.log" 2>&1
+[1;32mPASS[0m rows acked by the surviving 2/3 quorum (== 6)
+icegres/tests/tail_durability.sh: line 679:   869 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m ALL acked rows survive compute kill WITH an acceptor down (== 6)
+[1;32mPASS[0m one acceptor down: writes continued AND acked rows survived kill -9
+[1;34m==>[0m (10c) quorum tail: flush + watermark = exactly-once across a crash
+[1;32mPASS[0m rows COMMITTED by the fence-forced flush (== 6)
+icegres/tests/tail_durability.sh: line 692:   894 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m no double-apply after commit + crash (watermark honored) (== 6)
+[1;32mPASS[0m exactly-once held across commit -> kill -9 -> replay (quorum tail)
+[1;34m==>[0m (10d) quorum tail seq floor: post-flush restart + new inserts survive
+icegres/tests/tail_durability.sh: line 706:   920 Killed: 9                  "$BIN" serve --host "$PG_HOST" --port "$PG_PORT" --write-buffer-ms "$BUF_MS" "$@" >> "$SERVE_LOG" 2>&1
+[1;32mPASS[0m BOTH generations present after the second crash (== 9)
+[1;32mPASS[0m post-restart sequences cleared the persisted watermark (quorum tail)
+[1;32mPASS[0m second generation COMMITTED by the fence-forced flush (== 9)
+[1;34m==>[0m (10e) quorum tail fencing: a second server supersedes the first
+[1;32mPASS[0m second server recovered the first's acked rows (== 11)
+[1;32mPASS[0m first server's INSERT failed with the superseded error (fenced, no lock files)
+[1;32mPASS[0m the new owner serves and commits (old rows + its own) (== 12)
+[1;32mPASS[0m the second server owns the quorum log end to end
+[1;34m==>[0m all assertions passed (71)

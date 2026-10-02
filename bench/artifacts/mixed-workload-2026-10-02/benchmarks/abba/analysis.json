@@ -1,0 +1,339 @@
+{
+  "all_four_runs_complete_correct_and_error_free": true,
+  "all_raw_sample_summaries_recomputed": true,
+  "gate_exit_code": 0,
+  "run_checks": [
+    {
+      "label": "baseline-1",
+      "raw_counts_quantiles_max_and_throughput_recomputed": true,
+      "cleanup_checkpoint": "complete",
+      "workload_duration_seconds": 38.16619479190558,
+      "namespace": "mixed_8cf6eade360a"
+    },
+    {
+      "label": "candidate-1",
+      "raw_counts_quantiles_max_and_throughput_recomputed": true,
+      "cleanup_checkpoint": "complete",
+      "workload_duration_seconds": 33.127492792205885,
+      "namespace": "mixed_1e5304ce55a3"
+    },
+    {
+      "label": "candidate-2",
+      "raw_counts_quantiles_max_and_throughput_recomputed": true,
+      "cleanup_checkpoint": "complete",
+      "workload_duration_seconds": 32.65094687510282,
+      "namespace": "mixed_1874bd8fce72"
+    },
+    {
+      "label": "baseline-2",
+      "raw_counts_quantiles_max_and_throughput_recomputed": true,
+      "cleanup_checkpoint": "complete",
+      "workload_duration_seconds": 37.81394520797767,
+      "namespace": "mixed_39d6b2e7b5cd"
+    }
+  ],
+  "pairs": [
+    {
+      "pair": 1,
+      "gate": "PASS",
+      "candidate_change_percent": {
+        "transaction_ms": {
+          "p50": -14.28770797288279,
+          "p95": -14.771546759202248,
+          "p99": -24.58623905186801,
+          "max": -32.459729285784675
+        },
+        "analytics_ms": {
+          "p50": 2.2157868920499535,
+          "p95": 3.275955912369044,
+          "p99": 1.3107855275065194,
+          "max": -18.09947174490968
+        },
+        "point_read_ms": {
+          "p50": 3.0140066235226026,
+          "p95": 3.6616968530756466,
+          "p99": -0.2810911498367319,
+          "max": -17.500125461959282
+        },
+        "freshness_ms": {
+          "p50": 1.0020917449044209,
+          "p95": 0.7147936982437653,
+          "p99": 1.218028096844459,
+          "max": -17.08130629219736
+        },
+        "transactions_per_second": {
+          "value": 15.210031230872945
+        },
+        "operations_per_second": {
+          "value": -1.7805085750932759
+        },
+        "rss_peak_mb": {
+          "value": -4.053601340033497
+        },
+        "duration_seconds": {
+          "value": -13.202002523888812
+        }
+      }
+    },
+    {
+      "pair": 2,
+      "gate": "PASS",
+      "candidate_change_percent": {
+        "transaction_ms": {
+          "p50": -14.718513063000561,
+          "p95": -14.098353110346284,
+          "p99": -8.23554082107253,
+          "max": -18.85411286063713
+        },
+        "analytics_ms": {
+          "p50": -1.8046185069387266,
+          "p95": -0.4179370353876166,
+          "p99": -0.606316976875354,
+          "max": 23.067914218197338
+        },
+        "point_read_ms": {
+          "p50": -3.0760104251760234,
+          "p95": -0.09752236654276825,
+          "p99": -0.14098189745046508,
+          "max": 29.855996530517626
+        },
+        "freshness_ms": {
+          "p50": 0.028643915214021654,
+          "p95": -2.758624871892845,
+          "p99": -5.686551722270061,
+          "max": 33.6424891213271
+        },
+        "transactions_per_second": {
+          "value": 15.812706297996426
+        },
+        "operations_per_second": {
+          "value": 2.1693169861688233
+        },
+        "rss_peak_mb": {
+          "value": 1.5694334158531387
+        },
+        "duration_seconds": {
+          "value": -13.6536886179906
+        }
+      }
+    }
+  ],
+  "repeat_ranges": {
+    "baseline": {
+      "transaction_ms": {
+        "p50": {
+          "min": 111.7814,
+          "max": 112.4244,
+          "max_over_min_percent": 0.5752298682965229
+        },
+        "p95": {
+          "min": 126.0133,
+          "max": 138.037,
+          "max_over_min_percent": 9.54161187747642
+        },
+        "p99": {
+          "min": 137.8173,
+          "max": 181.9831,
+          "max_over_min_percent": 32.04662984980842
+        },
+        "max": {
+          "min": 183.4575419779867,
+          "max": 258.17066617310047,
+          "max_over_min_percent": 40.7250219258245
+        }
+      },
+      "analytics_ms": {
+        "p50": {
+          "min": 10.6012,
+          "max": 10.9386,
+          "max_over_min_percent": 3.182658566954677
+        },
+        "p95": {
+          "min": 14.5955,
+          "max": 14.698,
+          "max_over_min_percent": 0.7022712479874071
+        },
+        "p99": {
+          "min": 17.0208,
+          "max": 18.0121,
+          "max_over_min_percent": 5.82405057341604
+        },
+        "max": {
+          "min": 27.26966585032642,
+          "max": 45.843416126444936,
+          "max_over_min_percent": 68.11139666346952
+        }
+      },
+      "point_read_ms": {
+        "p50": {
+          "min": 9.8739,
+          "max": 10.2828,
+          "max_over_min_percent": 4.141220794215039
+        },
+        "p95": {
+          "min": 14.1506,
+          "max": 14.2393,
+          "max_over_min_percent": 0.6268285443726818
+        },
+        "p99": {
+          "min": 16.8816,
+          "max": 17.8234,
+          "max_over_min_percent": 5.578855084826095
+        },
+        "max": {
+          "min": 26.677916990593076,
+          "max": 44.92395813576877,
+          "max_over_min_percent": 68.39379982930996
+        }
+      },
+      "freshness_ms": {
+        "p50": {
+          "min": 12.219,
+          "max": 12.3342,
+          "max_over_min_percent": 0.9427940093297282
+        },
+        "p95": {
+          "min": 16.4901,
+          "max": 16.5922,
+          "max_over_min_percent": 0.6191593744125035
+        },
+        "p99": {
+          "min": 18.4611,
+          "max": 18.7352,
+          "max_over_min_percent": 1.4847435959937316
+        },
+        "max": {
+          "min": 20.692833000794053,
+          "max": 25.28129192069173,
+          "max_over_min_percent": 22.1741456074265
+        }
+      },
+      "transactions_per_second": {
+        "min": 7.860359190527032,
+        "max": 7.933581073066889,
+        "max_over_min_percent": 0.931533544015406
+      },
+      "operations_per_second": {
+        "min": 196.19745993694417,
+        "max": 200.22954978002528,
+        "max_over_min_percent": 2.0551182693073544
+      },
+      "rss_peak_mb": {
+        "min": 326.484375,
+        "max": 334.515625,
+        "max_over_min_percent": 2.4599186408231555
+      }
+    },
+    "candidate": {
+      "transaction_ms": {
+        "p50": {
+          "min": 95.8104,
+          "max": 95.8772,
+          "max_over_min_percent": 0.0697210323722608
+        },
+        "p95": {
+          "min": 108.2475,
+          "max": 117.6468,
+          "max_over_min_percent": 8.683156654888101
+        },
+        "p99": {
+          "min": 126.4673,
+          "max": 137.2403,
+          "max_over_min_percent": 8.518407525107285
+        },
+        "max": {
+          "min": 148.86824996210635,
+          "max": 174.36916683800519,
+          "max_over_min_percent": 17.129856018586874
+        }
+      },
+      "analytics_ms": {
+        "p50": {
+          "min": 10.7412,
+          "max": 10.8361,
+          "max_over_min_percent": 0.8835139463002406
+        },
+        "p95": {
+          "min": 14.5345,
+          "max": 15.1795,
+          "max_over_min_percent": 4.437717155732912
+        },
+        "p99": {
+          "min": 16.9176,
+          "max": 18.2482,
+          "max_over_min_percent": 7.865181822480727
+        },
+        "max": {
+          "min": 33.56020897626877,
+          "max": 37.545999977737665,
+          "max_over_min_percent": 11.876538087970022
+        }
+      },
+      "point_read_ms": {
+        "p50": {
+          "min": 9.9665,
+          "max": 10.1715,
+          "max_over_min_percent": 2.0568905834545737
+        },
+        "p95": {
+          "min": 14.1368,
+          "max": 14.7607,
+          "max_over_min_percent": 4.413304283854913
+        },
+        "p99": {
+          "min": 16.8578,
+          "max": 17.7733,
+          "max_over_min_percent": 5.4307204973365275
+        },
+        "max": {
+          "min": 34.64287496171892,
+          "max": 37.062209099531174,
+          "max_over_min_percent": 6.98364134179299
+        }
+      },
+      "freshness_ms": {
+        "p50": {
+          "min": 12.2225,
+          "max": 12.4578,
+          "max_over_min_percent": 1.9251380650439742
+        },
+        "p95": {
+          "min": 16.0352,
+          "max": 16.7108,
+          "max_over_min_percent": 4.213230892037512
+        },
+        "p99": {
+          "min": 17.4113,
+          "max": 18.9634,
+          "max_over_min_percent": 8.91432575396438
+        },
+        "max": {
+          "min": 20.96291701309383,
+          "max": 27.654417091980577,
+          "max_over_min_percent": 31.920653383816333
+        }
+      },
+      "transactions_per_second": {
+        "min": 9.055922278264985,
+        "max": 9.18809494706439,
+        "max_over_min_percent": 1.4595163776596198
+      },
+      "operations_per_second": {
+        "min": 196.66444547632128,
+        "max": 200.45360476178809,
+        "max_over_min_percent": 1.926712922760121
+      },
+      "rss_peak_mb": {
+        "min": 313.25,
+        "max": 339.765625,
+        "max_over_min_percent": 8.464684756584195
+      }
+    }
+  },
+  "limits": [
+    "Two runs per binary on one local host; not a capacity or Lakebase benchmark.",
+    "RSS peak validated as finite/positive by the gate; raw RSS sampling series is not retained, so independent RSS recomputation is unavailable.",
+    "No tail/quorum or fault injection in this synchronous fixture.",
+    "No query stall occurred in this series; the earlier stall cause is not proven solely by this successful rerun."
+  ]
+}

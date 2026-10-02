@@ -1,0 +1,50 @@
+   Compiling icegres v0.1.0 ($WORKTREE/icegres)
+    Finished `release` profile [optimized] target(s) in 1m 17s
+     Running unittests src/main.rs (target/release/deps/icegres-f7dc1dc7557ab949)
+
+running 5 tests
+test cache::drop_tests::registration_generation_fences_delayed_metadata_absence ... FAILED
+test cache::drop_tests::registration_generation_fences_delayed_plain_provider ... FAILED
+test cache::drop_tests::missing_provider_rejects_insert_before_and_after_delegate_planning ... FAILED
+test cache::drop_tests::registration_generation_fences_delayed_time_travel_absence ... FAILED
+test cache::drop_tests::registration_generation_fences_delayed_time_travel_provider ... FAILED
+
+failures:
+
+---- cache::drop_tests::registration_generation_fences_delayed_metadata_absence stdout ----
+
+thread 'cache::drop_tests::registration_generation_fences_delayed_metadata_absence' (254284766) panicked at src/cache_drop_tests.rs:600:5:
+assertion failed: !caching.was_dropped("removed")
+
+---- cache::drop_tests::registration_generation_fences_delayed_plain_provider stdout ----
+
+thread 'cache::drop_tests::registration_generation_fences_delayed_plain_provider' (254284767) panicked at src/cache_drop_tests.rs:635:10:
+stale plain provider must require retry
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- cache::drop_tests::missing_provider_rejects_insert_before_and_after_delegate_planning stdout ----
+
+thread 'cache::drop_tests::missing_provider_rejects_insert_before_and_after_delegate_planning' (254284765) panicked at src/cache_drop_tests.rs:823:5:
+invalidated insert plan must not escape
+
+---- cache::drop_tests::registration_generation_fences_delayed_time_travel_absence stdout ----
+
+thread 'cache::drop_tests::registration_generation_fences_delayed_time_travel_absence' (254284768) panicked at src/cache_drop_tests.rs:688:5:
+assertion failed: !caching.was_dropped("removed")
+
+---- cache::drop_tests::registration_generation_fences_delayed_time_travel_provider stdout ----
+
+thread 'cache::drop_tests::registration_generation_fences_delayed_time_travel_provider' (254284769) panicked at src/cache_drop_tests.rs:741:5:
+old snapshot must stay request-local
+
+
+failures:
+    cache::drop_tests::missing_provider_rejects_insert_before_and_after_delegate_planning
+    cache::drop_tests::registration_generation_fences_delayed_metadata_absence
+    cache::drop_tests::registration_generation_fences_delayed_plain_provider
+    cache::drop_tests::registration_generation_fences_delayed_time_travel_absence
+    cache::drop_tests::registration_generation_fences_delayed_time_travel_provider
+
+test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 379 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--bin icegres`

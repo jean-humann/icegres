@@ -1,0 +1,27 @@
+{
+  "recorded_at_utc": "2026-10-02T16:00:36.276882+00:00",
+  "source_commit": "257faf3c2d8aae892c5308c0522e7da8a7d8d205",
+  "source_tree": "2af00bc847a1d714897f6f8e8d8d426398ed956a",
+  "tracked_working_tree_clean": true,
+  "untracked_paths": [],
+  "command": "cargo build --release --locked --bins",
+  "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+  "cargo_lock_sha256": "c2001ddca65d63e45bfad511a65c652e3fe636c96bdd65e3960776ef95ced36f",
+  "binaries": {
+    "icegres": {
+      "sha256": "3bd5e2d08b49e8c1dad7aaefdca488f20da1aae71aaf25db39c222d540ded46f",
+      "bytes": 122900464,
+      "version": "icegres 0.1.0 (257faf3c2d8a 2026-10-02)"
+    },
+    "icegresd": {
+      "sha256": "3ee4428931b8b72ed8e1211fb018eb63df1dfba63bef17c848eace5d8819b04a",
+      "bytes": 6542192,
+      "version": "icegresd 0.1.0 (257faf3c2d8a 2026-10-02)"
+    },
+    "icekeeperd": {
+      "sha256": "27d222752e01501b9266846809d893e94b2abd73b3e57656ef50f5ef3957557a",
+      "bytes": 2768528,
+      "version": "icekeeperd 0.1.0 (257faf3c2d8a 2026-10-02)"
+    }
+  }
+}

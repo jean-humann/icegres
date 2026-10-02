@@ -1,0 +1,6 @@
+    Checking iceberg v0.9.1 (/private/tmp/icegres-mixed-gate-01a0fc62/icegres/vendor/iceberg-0.9.1)
+   Compiling icegres v0.1.0 (/private/tmp/icegres-mixed-gate-01a0fc62/icegres)
+    Checking iceberg-datafusion v0.9.1
+    Checking iceberg-catalog-rest v0.9.1
+    Checking iceberg-storage-opendal v0.9.1
+    Finished `release` profile [optimized] target(s) in 40.53s
