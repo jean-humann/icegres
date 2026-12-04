@@ -60,7 +60,7 @@ mod txn;
 /// proofs against the operator's OWN catalog/store/tail backend.
 mod verify;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context as _, Result};
@@ -238,9 +238,10 @@ enum Command {
         /// Enforce Lakekeeper-style authorization (ReBAC) from this policy
         /// file. Grants of read/write/drop/own on warehouse/namespace/table
         /// entities (inherited down the hierarchy) gate every SQL statement;
-        /// a denied statement returns SQLSTATE 42501. Pair with --auth-file so
-        /// principals are authenticated, not client-asserted. Without this
-        /// flag authorization is OPEN (any authenticated user, all tables).
+        /// a denied statement returns SQLSTATE 42501. Requires --auth-file
+        /// (startup is refused without it: an unauthenticated principal is
+        /// client-asserted). Without this flag authorization is OPEN (any
+        /// authenticated user, all tables).
         #[arg(long, env = "ICEGRES_AUTHZ_FILE")]
         authz_file: Option<PathBuf>,
 
@@ -917,6 +918,9 @@ async fn main() -> Result<()> {
             peer_tail,
             insecure,
         } => {
+            // Before the catalog connects: a misconfiguration must fail the
+            // boot, not the first query.
+            require_authn_for_authz(authz_file.as_deref(), auth_file.is_some())?;
             let serve_opts = ServeOpts {
                 idle_shutdown_secs,
                 health_port,
@@ -959,15 +963,7 @@ async fn main() -> Result<()> {
             flight_health_port,
             read_only,
         } => {
-            // Flight authorization needs an authenticated principal: reject
-            // --authz-file without --auth-file rather than trusting an
-            // anonymous connection (a silent authz bypass otherwise).
-            if authz_file.is_some() && auth_file.is_none() {
-                bail!(
-                    "--authz-file on flight-serve requires --auth-file: the Flight endpoint has \
-                     no authenticated principal to authorize without it"
-                );
-            }
+            require_authn_for_authz(authz_file.as_deref(), auth_file.is_some())?;
             enforce_secure_default(&host, auth_file.is_some(), insecure)?;
             let authorizer = build_authorizer(&authz_file, auth_file.is_some())?;
             // clap `requires` guarantees cert and key arrive together.
@@ -1130,6 +1126,25 @@ fn enforce_secure_default(host: &str, auth_present: bool, insecure: bool) -> Res
     );
 }
 
+/// Authorization without authentication is refused at startup, on every
+/// listener (`serve` with or without its tail API, `flight-serve`): the
+/// principal a policy checks would be whatever user name the client
+/// asserts, so any grant in the file is one startup parameter away from
+/// anyone who can reach the port. There is deliberately no override flag —
+/// nothing in the repository runs that combination, and a policy that any
+/// client can satisfy is not one worth starting with.
+fn require_authn_for_authz(authz_file: Option<&Path>, auth_present: bool) -> Result<()> {
+    match authz_file {
+        Some(path) if !auth_present => bail!(
+            "--authz-file / ICEGRES_AUTHZ_FILE ({}) requires --auth-file / ICEGRES_AUTH_FILE: \
+             without authentication the principal is whatever user name the client sends, so \
+             every grant in the policy would be open to anyone — refusing to start",
+            path.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Build the ReBAC authorizer from `--authz-file` (managed add-on). `None` =
 /// open (any authenticated principal, all tables). Shared by `serve` and
 /// `flight-serve` so both wire protocols enforce the identical policy.
@@ -1137,19 +1152,16 @@ fn build_authorizer(
     authz_file: &Option<PathBuf>,
     auth_present: bool,
 ) -> Result<Option<authz::SharedAuthorizer>> {
+    // Re-checked here so no caller can build an authorizer for an
+    // unauthenticated listener (the subcommand arms check first, before
+    // the catalog connects).
+    require_authn_for_authz(authz_file.as_deref(), auth_present)?;
     let Some(path) = authz_file else {
         return Ok(None);
     };
     #[cfg(feature = "managed")]
     {
         let a = Arc::new(authz::FileAuthorizer::load(path)?);
-        if !auth_present {
-            warn!(
-                "authorization is ENABLED but authentication is NOT (--auth-file unset): \
-                 principals are CLIENT-ASSERTED and spoofable. Pair --authz-file with \
-                 --auth-file in production."
-            );
-        }
         info!(
             authz_file = %path.display(),
             grants = a.grant_count(),
@@ -1160,7 +1172,7 @@ fn build_authorizer(
     }
     #[cfg(not(feature = "managed"))]
     {
-        let _ = (path, auth_present);
+        let _ = path;
         bail!(
             "--authz-file is a managed add-on: this open-source build was compiled \
              without the `managed` feature. Rebuild with --features managed, or omit \

@@ -792,6 +792,18 @@ async fn run_serve(mut args: ServeArgs) -> Result<()> {
     };
     let status_file = args.status_file.clone().unwrap_or_else(default_status_file);
 
+    // Computes inherit this environment and each would refuse to start with
+    // authorization but no authentication (`icegres serve` guard): fail this
+    // boot instead of crash-looping a compute on every first connection.
+    if std::env::var_os("ICEGRES_AUTHZ_FILE").is_some()
+        && std::env::var_os("ICEGRES_AUTH_FILE").is_none()
+    {
+        bail!(
+            "ICEGRES_AUTHZ_FILE requires ICEGRES_AUTH_FILE: the computes icegresd spawns \
+             inherit both and refuse authorization without authentication — refusing to start"
+        );
+    }
+
     let addr = format!("{}:{}", args.host, args.port);
     let listener = TcpListener::bind(&addr)
         .await
