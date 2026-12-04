@@ -159,7 +159,7 @@ use crate::dml;
 use crate::keyed;
 use crate::overwrite::{
     align_batch, apply_dml_to_batches, pk_columns_of, pk_columns_of_metadata, prepare_commit,
-    quote_ident, CommitOutcome, CommitUnknown, DmlKind, DmlStatement, OverwriteEngine,
+    quote_ident, same_fence, CommitOutcome, CommitUnknown, DmlKind, DmlStatement, OverwriteEngine,
     PreparedCommit, Settled, TableOp, MAX_COMMIT_ATTEMPTS,
 };
 use crate::tail::{
@@ -347,6 +347,14 @@ const SETTLE_ATTEMPTS: u32 = 3;
 
 /// The first pause between settle attempts; it doubles each time.
 const SETTLE_DELAY: Duration = Duration::from_millis(200);
+
+/// How long a rebase of an unsettled commit waits for its table load.
+const SETTLE_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The most requests one unsettled generation may have in flight (the
+/// original plus its rebases onto newer schemas or specs). Past this the
+/// generation stays unknown rather than posting yet another copy.
+const MAX_SETTLE_CANDIDATES: usize = 4;
 
 /// Retain committed `flushed(S)` generations at least this long before
 /// garbage collection. The age is the SECONDARY condition: a generation is
@@ -1402,6 +1410,40 @@ impl BufferState {
         }
     }
 
+    /// A rebased candidate of an unsettled generation landed instead of the
+    /// original: tag the generation with the snapshot that holds its rows.
+    fn retag_flushed(&self, ident: &TableIdent, from: i64, to: i64) {
+        let mut tables = self.tables.lock().expect("write-buffer lock poisoned");
+        if let Some(flushed_gen) = tables.get_mut(ident).and_then(|entry| {
+            entry
+                .flushed
+                .iter_mut()
+                .find(|g| g.commit == GenCommit::Snapshot(from))
+        }) {
+            flushed_gen.commit = GenCommit::Snapshot(to);
+        }
+    }
+
+    /// A copy of the rows of the flushed generation committed as
+    /// `snapshot_id`, to re-prepare the same commit on newer metadata.
+    #[allow(clippy::type_complexity)]
+    fn flushed_rows(
+        &self,
+        ident: &TableIdent,
+        snapshot_id: i64,
+    ) -> Option<(Vec<RecordBatch>, Vec<(Vec<u8>, u64, KeyedOp)>)> {
+        let tables = self.tables.lock().expect("write-buffer lock poisoned");
+        let flushed_gen = tables
+            .get(ident)?
+            .flushed
+            .iter()
+            .find(|g| g.commit == GenCommit::Snapshot(snapshot_id))?;
+        Some((
+            flushed_gen.batches.iter().map(|(_, b)| b.clone()).collect(),
+            flushed_gen.keyed.clone(),
+        ))
+    }
+
     fn move_flushed_back_to_pending(&self, ident: &TableIdent, snapshot_id: i64) {
         let mut tables = self.tables.lock().expect("write-buffer lock poisoned");
         if let Some(entry) = tables.get_mut(ident) {
@@ -1859,8 +1901,12 @@ pub struct WriteBuffer {
     /// exact request and block fences until the table's history settles it
     /// (its snapshot is there, or the branch moved past its parent without
     /// it — [`OverwriteEngine::settle_prepared`]). Installed before POST so
-    /// task cancellation follows the same rule.
-    uncertain: StdMutex<HashMap<TableIdent, Arc<PreparedCommit>>>,
+    /// task cancellation follows the same rule. Each table holds the
+    /// CANDIDATES posted for its one unsettled generation: the original
+    /// first (its snapshot id tags the flushed generation), then any rebase
+    /// onto a newer schema or spec ([`Settled::Stale`]). All assert the same
+    /// table UUID and branch parent, so at most one can ever apply.
+    uncertain: StdMutex<HashMap<TableIdent, Vec<Arc<PreparedCommit>>>>,
     /// Per-table keyed serialization (L1; see [`KeyedSerial`]).
     keyed_serial: KeyedSerial,
     /// S5 — per-table keyed-activation cache, so the fallback path never
@@ -2767,8 +2813,29 @@ impl WriteBuffer {
                     .map(String::as_str),
             )
         });
+        // An unsettled generation is tagged with its ORIGINAL request's
+        // snapshot id, but a rebase of it may be the copy that landed: any
+        // candidate's snapshot proves the rows are in the table. Read before
+        // the closure runs, so no lock nests inside the state lock.
+        let rebased: Option<(i64, Vec<i64>)> = self
+            .uncertain
+            .lock()
+            .expect("uncertain commit lock poisoned")
+            .get(ident)
+            .and_then(|candidates| {
+                let (first, rest) = candidates.split_first()?;
+                Some((
+                    first.snapshot_id(),
+                    rest.iter().map(|c| c.snapshot_id()).collect(),
+                ))
+            });
         move |commit| match commit {
-            GenCommit::Snapshot(s) => metadata.snapshot_by_id(*s).is_some(),
+            GenCommit::Snapshot(s) => {
+                metadata.snapshot_by_id(*s).is_some()
+                    || rebased.as_ref().is_some_and(|(tag, others)| {
+                        tag == s && others.iter().any(|o| metadata.snapshot_by_id(*o).is_some())
+                    })
+            }
             GenCommit::CoveredByWatermark(mark) => scan_mark.is_some_and(|w| w >= *mark),
         }
     }
@@ -2795,20 +2862,22 @@ impl WriteBuffer {
         // the flush: the fencing statement itself stays bounded.
         let _commit = crate::stmtctl::commit_scope();
         self.gc_flushed();
-        let uncertain: Vec<_> = self
+        let uncertain: Vec<TableIdent> = self
             .uncertain
             .lock()
             .expect("uncertain commit lock poisoned")
-            .iter()
-            .map(|(ident, prepared)| (ident.clone(), prepared.clone()))
+            .keys()
+            .cloned()
             .collect();
         let mut first_err: Option<anyhow::Error> = None;
         // One settle attempt per tick: the flush cadence is the retry delay.
-        for (ident, prepared) in uncertain {
-            let settled = self.engine.settle_prepared(&ident, &prepared).await;
-            if self.apply_settled(&ident, &prepared, settled) {
+        for ident in uncertain {
+            let Some((tag, settled)) = self.settle_once(&ident).await else {
+                continue;
+            };
+            if self.apply_settled(&ident, tag, settled) {
                 first_err.get_or_insert_with(|| anyhow!(CommitUnknown {
-                    message: format!("buffered commit for {ident} remains unknown; its generation is retained and will not be posted again until the table's history settles it"),
+                    message: format!("buffered commit for {ident} remains unknown; its rows stay retained, and each flush tick re-reads the table history and, while the branch still points at the commit's parent, posts the commit again (every copy asserts that same parent, so at most one can apply)"),
                 }));
             }
         }
@@ -2948,40 +3017,7 @@ impl WriteBuffer {
             let pk = self.engine.pk_columns(&table)?;
             let rows: usize =
                 batches.iter().map(|b| b.num_rows()).sum::<usize>() + keyed_snapshot.len();
-            // Compose the window: pending inserts first, then ONE delete
-            // covering every keyed key (updated AND deleted), then the
-            // replacement rows of the upserts. `prepare_commit` folds each
-            // Append through every LATER Dml op, so ordering is semantic.
-            let mut ops: Vec<TableOp> = Vec::with_capacity(3);
-            if !batches.is_empty() {
-                ops.push(TableOp::Append(batches));
-            }
-            if !keyed_snapshot.is_empty() {
-                let key_rows: Vec<RecordBatch> = keyed_snapshot
-                    .iter()
-                    .map(|(_, _, op)| op.key_row.clone())
-                    .collect();
-                let keys_batch = arrow::compute::concat_batches(&key_rows[0].schema(), &key_rows)
-                    .map_err(|e| anyhow!("cannot concatenate keyed keys: {e}"))?;
-                let predicate = keyed::render_keys_predicate(&keys_batch)?;
-                ops.push(TableOp::Dml(DmlStatement {
-                    kind: DmlKind::Delete,
-                    namespace: ident.namespace().clone().inner().join("."),
-                    table: ident.name().to_string(),
-                    alias: None,
-                    predicate: Some(predicate),
-                }));
-                let upserts: Vec<RecordBatch> = keyed_snapshot
-                    .iter()
-                    .filter_map(|(_, _, op)| match &op.kind {
-                        KeyedKind::Upsert(row) => Some(row.clone()),
-                        KeyedKind::Delete => None,
-                    })
-                    .collect();
-                if !upserts.is_empty() {
-                    ops.push(TableOp::Append(upserts));
-                }
-            }
+            let ops = compose_flush_ops(ident, batches, &keyed_snapshot)?;
             // Record the drained tail sequence in the SAME atomic commit
             // (the exactly-once watermark boot replay filters against),
             // under THIS tail's namespaced key only. Never regress a
@@ -3066,7 +3102,7 @@ impl WriteBuffer {
                 self.uncertain
                     .lock()
                     .expect("uncertain commit lock poisoned")
-                    .insert(ident.clone(), prepared.clone());
+                    .insert(ident.clone(), vec![prepared.clone()]);
             }
             match self.engine.post_prepared(ident, &prepared).await {
                 Ok(CommitOutcome::Committed) => {
@@ -3107,8 +3143,8 @@ impl WriteBuffer {
                         // history, a bounded number of times: absence of the
                         // snapshot alone never authorizes a fresh commit, but
                         // a branch that moved past the asserted parent does.
-                        match self.settle_bounded(ident, &prepared).await {
-                            Settled::Landed => return Ok(()),
+                        match self.settle_bounded(ident).await {
+                            Settled::Landed(_) => return Ok(()),
                             Settled::Rejected => {
                                 conflicts.push(format!(
                                     "unknown outcome settled as not committed: {e:#}"
@@ -3116,7 +3152,7 @@ impl WriteBuffer {
                                 continue;
                             }
                             // Still unknown: later flush ticks keep asking.
-                            Settled::Unknown => return Err(e),
+                            Settled::Stale | Settled::Unknown => return Err(e),
                         }
                     }
                     self.uncertain
@@ -3194,51 +3230,175 @@ impl WriteBuffer {
     /// Settle an unknown buffered commit with up to [`SETTLE_ATTEMPTS`]
     /// history reads, [`SETTLE_DELAY`] apart (doubling), then apply the
     /// verdict ([`apply_settled`](Self::apply_settled)).
-    async fn settle_bounded(&self, ident: &TableIdent, prepared: &Arc<PreparedCommit>) -> Settled {
+    async fn settle_bounded(&self, ident: &TableIdent) -> Settled {
         let mut delay = SETTLE_DELAY;
-        let mut settled = Settled::Unknown;
+        let mut verdict = None;
         for attempt in 1..=SETTLE_ATTEMPTS {
-            settled = self.engine.settle_prepared(ident, prepared).await;
-            if settled != Settled::Unknown || attempt == SETTLE_ATTEMPTS {
+            verdict = self.settle_once(ident).await;
+            let unsettled = verdict.is_none_or(|(_, s)| matches!(s, Settled::Unknown));
+            if !unsettled || attempt == SETTLE_ATTEMPTS {
                 break;
             }
             tokio::time::sleep(delay).await;
             delay *= 2;
         }
-        self.apply_settled(ident, prepared, settled);
+        let Some((tag, settled)) = verdict else {
+            return Settled::Unknown;
+        };
+        self.apply_settled(ident, tag, settled);
         settled
     }
 
-    /// Apply a settle verdict to a retained generation, so the table is
-    /// unblocked whichever way it went. Landed: the flushed(S) bookkeeping
-    /// with the known snapshot id is already right, only the quarantine
-    /// lifts. Rejected: the generation's rows go back to pending and the
-    /// next flush commits them afresh (the old request can never apply).
-    /// Returns whether the commit is still unknown (the table stays
-    /// quarantined).
-    fn apply_settled(
+    /// One settle read over the table's candidates
+    /// ([`OverwriteEngine::settle_prepared`]). A [`Settled::Stale`] verdict
+    /// rebases the generation ([`rebase_unsettled`](Self::rebase_unsettled)),
+    /// so the result is never `Stale`. Returns the generation's tag (the
+    /// original request's snapshot id) with the verdict, or `None` when the
+    /// table has nothing unsettled.
+    async fn settle_once(&self, ident: &TableIdent) -> Option<(i64, Settled)> {
+        let candidates = self
+            .uncertain
+            .lock()
+            .expect("uncertain commit lock poisoned")
+            .get(ident)
+            .cloned()?;
+        let tag = candidates.first()?.snapshot_id();
+        let settled = match self.engine.settle_prepared(ident, &candidates).await {
+            Settled::Stale => self.rebase_unsettled(ident, &candidates).await,
+            settled => settled,
+        };
+        Some((tag, settled))
+    }
+
+    /// No candidate of an unsettled generation can apply on the current
+    /// metadata, although the branch still points at their parent: another
+    /// client changed the current schema or default spec without committing
+    /// data. Re-prepare the SAME rows on the current metadata. The new
+    /// request asserts the same parent, so it and every earlier candidate
+    /// stay mutually exclusive even if an older schema or spec id becomes
+    /// current again and a delayed copy arrives. It joins the candidates
+    /// BEFORE it is posted: from then on any of their snapshots settles the
+    /// generation. When the rows cannot be prepared on the new schema (an
+    /// incompatible change), the generation stays unknown, exactly as
+    /// pending rows would fail their flush.
+    async fn rebase_unsettled(
         &self,
         ident: &TableIdent,
-        prepared: &Arc<PreparedCommit>,
-        settled: Settled,
-    ) -> bool {
-        let snapshot_id = prepared.snapshot_id();
-        match settled {
-            Settled::Unknown => return true,
-            Settled::Landed => tracing::warn!(
+        candidates: &[Arc<PreparedCommit>],
+    ) -> Settled {
+        let Some(original) = candidates.first() else {
+            return Settled::Unknown;
+        };
+        if self.tail.is_some() || candidates.len() >= MAX_SETTLE_CANDIDATES {
+            tracing::warn!(
                 table = %ident,
-                snapshot_id,
-                "buffered commit with an unknown outcome LANDED (its snapshot is in \
-                 the table history); the table is unblocked"
-            ),
-            Settled::Rejected => {
+                candidates = candidates.len(),
+                "an unsettled buffered commit was rebased too many times; it stays unknown"
+            );
+            return Settled::Unknown;
+        }
+        let tag = original.snapshot_id();
+        let Some((batches, keyed)) = self.state.flushed_rows(ident, tag) else {
+            return Settled::Unknown;
+        };
+        let rebased = async {
+            let table = tokio::time::timeout(SETTLE_LOAD_TIMEOUT, self.catalog.load_table(ident))
+                .await
+                .map_err(|_| anyhow!("timed out loading {ident}"))?
+                .map_err(|e| anyhow!("failed to load table {ident}: {e}"))?;
+            let pk = self.engine.pk_columns(&table)?;
+            let ops = compose_flush_ops(ident, batches, &keyed)?;
+            prepare_commit(&table, &ops, pk.as_deref(), self.engine.branch(), None).await
+        }
+        .await;
+        let prepared = match rebased {
+            Ok(Some(prepared)) => Arc::new(prepared),
+            Ok(None) => return Settled::Unknown,
+            Err(error) => {
+                tracing::warn!(
+                    table = %ident,
+                    snapshot_id = tag,
+                    "cannot rebase an unsettled buffered commit onto the table's new schema \
+                     or spec; it stays unknown: {error:#}"
+                );
+                return Settled::Unknown;
+            }
+        };
+        // Exclusive only if it asserts the very same table and parent; the
+        // branch or the table may have changed since the settle read.
+        if !same_fence(original.request(), prepared.request()) {
+            return Settled::Unknown;
+        }
+        {
+            let mut uncertain = self
+                .uncertain
+                .lock()
+                .expect("uncertain commit lock poisoned");
+            match uncertain.get_mut(ident) {
+                Some(current) if current.first().map(|c| c.snapshot_id()) == Some(tag) => {
+                    current.push(prepared.clone());
+                }
+                _ => return Settled::Unknown,
+            }
+        }
+        tracing::warn!(
+            table = %ident,
+            snapshot_id = tag,
+            rebased_snapshot_id = prepared.snapshot_id(),
+            "an unsettled buffered commit no longer matches the table's current schema or \
+             spec; posting its rows rebased onto the same parent"
+        );
+        match self.engine.post_prepared(ident, &prepared).await {
+            Ok(CommitOutcome::Committed) => Settled::Landed(prepared.snapshot_id()),
+            Ok(CommitOutcome::Conflict(_)) => {
+                // A 409 is definite: this copy never applied and never will.
+                if let Some(current) = self
+                    .uncertain
+                    .lock()
+                    .expect("uncertain commit lock poisoned")
+                    .get_mut(ident)
+                {
+                    current.retain(|c| c.snapshot_id() != prepared.snapshot_id());
+                }
+                Settled::Unknown
+            }
+            Err(error) => {
+                tracing::warn!(table = %ident, "posting a rebased buffered commit failed: {error:#}");
+                Settled::Unknown
+            }
+        }
+    }
+
+    /// Apply a settle verdict to a retained generation, so the table is
+    /// unblocked whichever way it went. Landed: the flushed generation is
+    /// tagged with the snapshot that landed (a rebased candidate's, if that
+    /// copy won), and only the quarantine lifts. Rejected: the generation's
+    /// rows go back to pending and the next flush commits them afresh (no
+    /// candidate can ever apply). `tag` is the original request's snapshot
+    /// id. Returns whether the commit is still unknown (the table stays
+    /// quarantined).
+    fn apply_settled(&self, ident: &TableIdent, tag: i64, settled: Settled) -> bool {
+        match settled {
+            Settled::Stale | Settled::Unknown => return true,
+            Settled::Landed(snapshot_id) => {
                 tracing::warn!(
                     table = %ident,
                     snapshot_id,
+                    "buffered commit with an unknown outcome LANDED (its snapshot is in \
+                     the table history); the table is unblocked"
+                );
+                if snapshot_id != tag {
+                    self.state.retag_flushed(ident, tag, snapshot_id);
+                }
+            }
+            Settled::Rejected => {
+                tracing::warn!(
+                    table = %ident,
+                    snapshot_id = tag,
                     "buffered commit with an unknown outcome did NOT land (the branch \
                      moved past its parent without it); its rows are re-queued"
                 );
-                self.state.move_flushed_back_to_pending(ident, snapshot_id);
+                self.state.move_flushed_back_to_pending(ident, tag);
             }
         }
         let mut uncertain = self
@@ -3247,7 +3407,8 @@ impl WriteBuffer {
             .expect("uncertain commit lock poisoned");
         if uncertain
             .get(ident)
-            .is_some_and(|p| p.snapshot_id() == snapshot_id)
+            .and_then(|candidates| candidates.first())
+            .is_some_and(|p| p.snapshot_id() == tag)
         {
             uncertain.remove(ident);
         }
@@ -3266,6 +3427,46 @@ impl WriteBuffer {
         self.state
             .retain_flushed(|g| !flushed_gen_expired(g, FLUSHED_GC));
     }
+}
+
+/// Compose one flush window: pending inserts first, then ONE delete
+/// covering every keyed key (updated AND deleted), then the replacement
+/// rows of the upserts. `prepare_commit` folds each Append through every
+/// LATER Dml op, so ordering is semantic.
+fn compose_flush_ops(
+    ident: &TableIdent,
+    batches: Vec<RecordBatch>,
+    keyed: &[(Vec<u8>, u64, KeyedOp)],
+) -> Result<Vec<TableOp>> {
+    let mut ops: Vec<TableOp> = Vec::with_capacity(3);
+    if !batches.is_empty() {
+        ops.push(TableOp::Append(batches));
+    }
+    if !keyed.is_empty() {
+        let key_rows: Vec<RecordBatch> =
+            keyed.iter().map(|(_, _, op)| op.key_row.clone()).collect();
+        let keys_batch = arrow::compute::concat_batches(&key_rows[0].schema(), &key_rows)
+            .map_err(|e| anyhow!("cannot concatenate keyed keys: {e}"))?;
+        let predicate = keyed::render_keys_predicate(&keys_batch)?;
+        ops.push(TableOp::Dml(DmlStatement {
+            kind: DmlKind::Delete,
+            namespace: ident.namespace().clone().inner().join("."),
+            table: ident.name().to_string(),
+            alias: None,
+            predicate: Some(predicate),
+        }));
+        let upserts: Vec<RecordBatch> = keyed
+            .iter()
+            .filter_map(|(_, _, op)| match &op.kind {
+                KeyedKind::Upsert(row) => Some(row.clone()),
+                KeyedKind::Delete => None,
+            })
+            .collect();
+        if !upserts.is_empty() {
+            ops.push(TableOp::Append(upserts));
+        }
+    }
+    Ok(ops)
 }
 
 /// Without a registered freshness provider we cannot advance an optional

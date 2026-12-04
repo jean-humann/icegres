@@ -1574,42 +1574,73 @@ impl OverwriteEngine {
     }
 
     /// Settle a buffered commit whose outcome came back unknown, from the
-    /// table's history ([`commit_evidence`]):
+    /// table's history ([`commit_evidence`]). `candidates` are every request
+    /// posted for ONE buffered generation: the original, then any rebase of
+    /// it onto a newer schema or spec ([`Settled::Stale`]). They all assert
+    /// the same table UUID and the same branch parent, so at most one of
+    /// them can ever apply: the first to land moves the branch, and every
+    /// other copy then fails its `assert-ref-snapshot-id` for good.
     ///
-    /// - the prepared snapshot is in the table: it LANDED;
-    /// - the branch moved past the commit's asserted parent and the chain
-    ///   back to that parent does not contain it: the commit can never pass
-    ///   its `assert-ref-snapshot-id` again, so it was REJECTED and the
-    ///   rows may be committed afresh;
-    /// - the branch still points at the parent: the commit has not landed
-    ///   yet. Re-post the IDENTICAL request. Both copies assert the same
-    ///   parent, so at most one of them can ever apply (the other gets 409)
-    ///   and a still-delayed original can no longer double-apply.
+    /// - a candidate's snapshot is in the table: it LANDED;
+    /// - the branch moved past the asserted parent and the chain back to
+    ///   that parent contains no candidate: none can ever pass its
+    ///   `assert-ref-snapshot-id` again, so all were REJECTED and the rows
+    ///   may be committed afresh;
+    /// - the branch still points at the parent: nothing has landed yet.
+    ///   Re-post the IDENTICAL request of the newest candidate whose
+    ///   requirements still hold; a still-delayed copy can no longer
+    ///   double-apply. When no candidate's requirements hold (another
+    ///   client changed the current schema or default spec without
+    ///   committing data), none of them can apply NOW, but that is not a
+    ///   rejection: Iceberg can make an older schema or spec id current
+    ///   again (an equal schema or spec reuses its id, and
+    ///   `set-current-schema` / `set-default-spec` accept any id still in
+    ///   the table), and a delayed copy would then pass. The result is
+    ///   [`Settled::Stale`]: the caller rebases the same rows onto the
+    ///   current metadata as one more candidate asserting the same parent.
+    ///   Only the parent assertion makes candidates exclusive; the schema
+    ///   and spec ids are never trusted as a permanent fence.
     ///
     /// Anything else (catalog unreachable, table replaced, history broken
     /// by snapshot expiry) stays [`Settled::Unknown`]: the caller keeps the
     /// generation and asks again later.
-    pub async fn settle_prepared(&self, ident: &TableIdent, prepared: &PreparedCommit) -> Settled {
-        if prepared.request.identifier.as_ref() != Some(ident) {
+    pub async fn settle_prepared(
+        &self,
+        ident: &TableIdent,
+        candidates: &[Arc<PreparedCommit>],
+    ) -> Settled {
+        if candidates.is_empty()
+            || candidates
+                .iter()
+                .any(|c| c.request.identifier.as_ref() != Some(ident))
+        {
             return Settled::Unknown;
         }
-        match self.commit_evidence_now(ident, &prepared.request).await {
-            Some(CommitEvidence::Landed) => return Settled::Landed,
-            Some(CommitEvidence::Rejected) => return Settled::Rejected,
-            Some(CommitEvidence::NotYet) => {}
-            Some(CommitEvidence::Unknown) | None => return Settled::Unknown,
-        }
-        match self.post_prepared(ident, prepared).await {
-            Ok(CommitOutcome::Committed) => Settled::Landed,
-            // The branch moved between the read and the re-post: ask the
-            // history again (it now names the winner).
-            Ok(CommitOutcome::Conflict(_)) => {
-                match self.commit_evidence_now(ident, &prepared.request).await {
-                    Some(CommitEvidence::Landed) => Settled::Landed,
-                    Some(CommitEvidence::Rejected) => Settled::Rejected,
-                    _ => Settled::Unknown,
-                }
-            }
+        let Some(metadata) = self.load_metadata_now(ident).await else {
+            return Settled::Unknown;
+        };
+        let repost = match settle_from(candidates, &metadata) {
+            SettleRead::Done(settled) => return settled,
+            SettleRead::NotYet => match candidates
+                .iter()
+                .rev()
+                .find(|c| requirements_hold(&c.request, &metadata))
+            {
+                Some(candidate) => candidate,
+                None => return Settled::Stale,
+            },
+        };
+        match self.post_prepared(ident, repost).await {
+            Ok(CommitOutcome::Committed) => Settled::Landed(repost.snapshot_id),
+            // The table moved between the read and the re-post: ask the
+            // history again (it names the winner if the branch moved).
+            Ok(CommitOutcome::Conflict(_)) => match self.load_metadata_now(ident).await {
+                Some(metadata) => match settle_from(candidates, &metadata) {
+                    SettleRead::Done(settled) => settled,
+                    SettleRead::NotYet => Settled::Unknown,
+                },
+                None => Settled::Unknown,
+            },
             Err(error) => {
                 tracing::warn!(table = %ident, "re-posting an unsettled buffered commit failed: {error:#}");
                 Settled::Unknown
@@ -1617,13 +1648,9 @@ impl OverwriteEngine {
         }
     }
 
-    async fn commit_evidence_now(
-        &self,
-        ident: &TableIdent,
-        request: &CommitTableRequest,
-    ) -> Option<CommitEvidence> {
+    async fn load_metadata_now(&self, ident: &TableIdent) -> Option<iceberg::spec::TableMetadata> {
         match tokio::time::timeout(RECONCILE_TIMEOUT, self.catalog.load_table(ident)).await {
-            Ok(Ok(table)) => Some(commit_evidence(request, table.metadata())),
+            Ok(Ok(table)) => Some(table.metadata().clone()),
             _ => None,
         }
     }
@@ -1864,12 +1891,97 @@ fn request_snapshot_visible(request: &CommitTableRequest, table: &Table) -> bool
 /// ([`OverwriteEngine::settle_prepared`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settled {
-    /// The prepared snapshot is in the table.
-    Landed,
-    /// The commit can never apply: re-commit its rows.
+    /// This candidate's snapshot is in the table.
+    Landed(i64),
+    /// No candidate can ever apply: re-commit the rows.
     Rejected,
+    /// The branch still points at the asserted parent, but no candidate's
+    /// requirements hold on the current metadata (a schema or default spec
+    /// change without new data). None can apply now, yet an older schema or
+    /// spec id can become current again, so this is NOT a rejection: rebase
+    /// the rows as one more candidate asserting the same parent.
+    Stale,
     /// No proof either way yet: keep the generation and ask again later.
     Unknown,
+}
+
+/// The combined verdict of one metadata read over every candidate.
+enum SettleRead {
+    Done(Settled),
+    /// The branch still points at the shared parent: nothing landed yet.
+    NotYet,
+}
+
+/// Combine [`commit_evidence`] over candidates that all assert the same
+/// parent: one landed snapshot settles it; every candidate rejected (the
+/// branch moved past the parent without any of them) settles it the other
+/// way; anything unprovable stays unknown.
+fn settle_from(
+    candidates: &[Arc<PreparedCommit>],
+    metadata: &iceberg::spec::TableMetadata,
+) -> SettleRead {
+    let mut all_rejected = true;
+    let mut all_not_yet = true;
+    for candidate in candidates {
+        match commit_evidence(&candidate.request, metadata) {
+            CommitEvidence::Landed => {
+                return SettleRead::Done(Settled::Landed(candidate.snapshot_id))
+            }
+            CommitEvidence::Rejected => all_not_yet = false,
+            CommitEvidence::NotYet => all_rejected = false,
+            CommitEvidence::Unknown => {
+                all_rejected = false;
+                all_not_yet = false;
+            }
+        }
+    }
+    if all_rejected {
+        SettleRead::Done(Settled::Rejected)
+    } else if all_not_yet {
+        SettleRead::NotYet
+    } else {
+        SettleRead::Done(Settled::Unknown)
+    }
+}
+
+/// Whether the catalog would accept `request` against `metadata` now (every
+/// requirement passes, checked the way the catalog checks it).
+fn requirements_hold(
+    request: &CommitTableRequest,
+    metadata: &iceberg::spec::TableMetadata,
+) -> bool {
+    request
+        .requirements
+        .iter()
+        .all(|requirement| requirement.check(Some(metadata)).is_ok())
+}
+
+/// Whether two commit requests assert the same table (UUID) and the same
+/// branch parent, so the catalog can apply at most one of them: whichever
+/// lands first moves the branch, and the other then fails its
+/// `assert-ref-snapshot-id` for good (branches only move forward).
+pub(crate) fn same_fence(a: &CommitTableRequest, b: &CommitTableRequest) -> bool {
+    let uuid = |request: &CommitTableRequest| {
+        request.requirements.iter().find_map(|r| match r {
+            TableRequirement::UuidMatch { uuid } => Some(*uuid),
+            _ => None,
+        })
+    };
+    a.identifier == b.identifier
+        && uuid(a).is_some()
+        && uuid(a) == uuid(b)
+        && asserted_parent(a).is_some()
+        && asserted_parent(a) == asserted_parent(b)
+}
+
+/// The `assert-ref-snapshot-id` a commit request carries (branch, parent).
+pub(crate) fn asserted_parent(request: &CommitTableRequest) -> Option<(&str, Option<i64>)> {
+    request.requirements.iter().find_map(|r| match r {
+        TableRequirement::RefSnapshotIdMatch { r#ref, snapshot_id } => {
+            Some((r#ref.as_str(), *snapshot_id))
+        }
+        _ => None,
+    })
 }
 
 /// What one metadata load says about a prepared single-snapshot commit.
@@ -1918,12 +2030,7 @@ fn commit_evidence(
     if added.iter().all(|id| known(*id)) {
         return CommitEvidence::Landed;
     }
-    let Some((branch, parent)) = request.requirements.iter().find_map(|r| match r {
-        TableRequirement::RefSnapshotIdMatch { r#ref, snapshot_id } => {
-            Some((r#ref.as_str(), *snapshot_id))
-        }
-        _ => None,
-    }) else {
+    let Some((branch, parent)) = asserted_parent(request) else {
         return CommitEvidence::Unknown;
     };
     let head = metadata.snapshot_for_ref(branch).map(|s| s.snapshot_id());
@@ -2202,8 +2309,8 @@ impl PreparedCommit {
         }
     }
 
-    /// The catalog request this commit posts (test fixtures replay it).
-    #[cfg(test)]
+    /// The catalog request this commit posts (the write buffer compares the
+    /// fences of rebased copies; test fixtures replay it).
     pub(crate) fn request(&self) -> &CommitTableRequest {
         &self.request
     }
