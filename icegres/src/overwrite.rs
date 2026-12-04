@@ -1490,6 +1490,10 @@ impl OverwriteEngine {
         body: serde_json::Value,
         requests: &[&CommitTableRequest],
     ) -> Result<CommitOutcome> {
+        // The commit point: from here the running wire statement finishes
+        // and reports this outcome even past its deadline or a cancel
+        // (stmtctl.rs) — a commit is never abandoned in flight.
+        crate::stmtctl::enter_commit();
         let response = self.http.post(url).json(&body).send().await;
         let reason = match response {
             Ok(response) => {

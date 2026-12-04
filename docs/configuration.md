@@ -69,6 +69,50 @@ See [`catalog-support.md`](catalog-support.md) for the catalog compatibility mat
 | `ICEGRES_TXN_STRICT` | off | Refuse a multi-table `COMMIT` up front with `0A000` when the catalog cannot apply it atomically (only bites on catalogs lacking the multi-table transactions endpoint; with it — e.g. Lakekeeper — COMMITs are always atomic and this never triggers). |
 | `ICEGRES_TXN_MAX_BYTES` | `268435456` (256 MiB) | Conservative retained Arrow limit per explicit transaction, including buffered INSERT rows, materialized DML state, and eager SELECT results. Positive byte count; exhaustion aborts the statement with `53200` and requires rollback. |
 | `ICEGRES_TXN_TOTAL_MAX_BYTES` | `1073741824` (1 GiB) | Shared retained Arrow limit across explicit transactions and their outstanding result streams. Reservations survive COMMIT/ROLLBACK until a result stream releases its data. Positive byte count; malformed or zero values fail startup. |
+| `ICEGRES_STATEMENT_TIMEOUT_MS` | `0` (no limit) | Default deadline of every pgwire statement, in ms (PostgreSQL units such as `30s` or `2min` are also accepted). See [Statement deadline and cancellation](#statement-deadline-and-cancellation). An unparsable value fails startup. |
+
+### Statement deadline and cancellation
+
+A pgwire statement is bounded as a whole: planning, execution and the
+streaming of every row to the client. When its deadline passes, the server
+stops the stream, drops the plan (its memory goes back to the pool) and
+answers SQLSTATE `57014` `canceling statement due to statement timeout`.
+The session stays usable; an open transaction is marked failed, as in
+PostgreSQL.
+
+* **Default**: `ICEGRES_STATEMENT_TIMEOUT_MS` (`0` = no limit).
+* **Per session**: `SET statement_timeout = 200` (bare numbers are ms;
+  `us`, `ms`, `s`, `min`, `h` and `d` units are accepted, e.g.
+  `SET statement_timeout = '5s'`). `0` disables the limit for the session,
+  even when the server default is set. `SET statement_timeout TO DEFAULT`
+  returns to the server default. `SHOW statement_timeout` reports the value
+  in effect. The setting is not transactional, and `SET LOCAL` is not
+  supported.
+* A simple-query string holding several statements is bounded as one unit.
+  On the extended protocol, Parse and Execute are bounded; Describe is not.
+
+**Cancellation.** Each connection receives a random backend key (pid and
+secret, from the OS CSPRNG) in its BackendKeyData. A `CancelRequest` that
+carries a connection's exact key cancels the statement running on it with
+SQLSTATE `57014` `canceling statement due to user request` (libpq
+`PQcancel`, JDBC `Statement.cancel()`, tokio-postgres `cancel_token()`).
+Any other `CancelRequest` (unknown pid, wrong secret, idle connection) is
+ignored without a reply, as PostgreSQL does.
+
+**Writes.** A write is interrupted only before it starts to commit:
+
+| Interrupted while… | Outcome |
+|---|---|
+| planning, reading, computing or writing data files (INSERT … SELECT, UPDATE, DELETE, the statements of an open transaction) | `57014`; nothing is committed. Data files already written stay unreferenced until `maintain remove-orphans`. |
+| waiting for the write-buffer flush lock | `57014`; the rows stay buffered for the next flush. |
+| sending a catalog commit (autocommit INSERT/UPDATE/DELETE, `COMMIT`, DDL) or flushing the write buffer | not interrupted: the commit finishes and its own result (success or error) is reported. |
+
+A `COMMIT` interrupted before its catalog commit is sent discards the
+transaction (nothing is applied) and reports `57014`. `COPY … FROM STDIN` is
+not supported; `COPY … TO STDOUT` is a read and is cancellable throughout.
+Interruption is cooperative: it takes effect the next time the statement
+waits (a batch boundary, I/O, a lock), which in practice is within
+milliseconds.
 
 ## Serving — Arrow Flight SQL (`icegres flight-serve`)
 

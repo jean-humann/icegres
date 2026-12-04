@@ -80,6 +80,7 @@ use datafusion_postgres::pgwire::api::auth::sasl::SASLAuthStartupHandler;
 use datafusion_postgres::pgwire::api::auth::{
     AuthSource, DefaultServerParameterProvider, StartupHandler,
 };
+use datafusion_postgres::pgwire::api::cancel::CancelHandler;
 use datafusion_postgres::pgwire::api::portal::Format;
 use datafusion_postgres::pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use datafusion_postgres::pgwire::api::results::{
@@ -87,6 +88,7 @@ use datafusion_postgres::pgwire::api::results::{
 };
 use datafusion_postgres::pgwire::api::{ClientInfo, ErrorHandler, PgWireServerHandlers};
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use datafusion_postgres::pgwire::messages::cancel::CancelRequest;
 use datafusion_postgres::pgwire::messages::copy::CopyData;
 use datafusion_postgres::pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use datafusion_postgres::pgwire::tokio::tokio_rustls::rustls;
@@ -170,6 +172,50 @@ impl StartupHandler for IcegresStartupHandler {
     }
 }
 
+/// The per-connection startup handler: the auth flavor above plus this
+/// connection's backend key (stmtctl.rs). pgwire asks the factory for a
+/// startup handler once per connection and keeps it until the connection
+/// ends, so the key registered here lives exactly as long as the session
+/// and is deregistered when the handler drops.
+struct KeyedStartupHandler {
+    inner: IcegresStartupHandler,
+    key: crate::stmtctl::ConnKey,
+}
+
+#[async_trait]
+impl StartupHandler for KeyedStartupHandler {
+    async fn on_startup<C>(
+        &self,
+        client: &mut C,
+        message: PgWireFrontendMessage,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        // Set before delegating: pgwire sends BackendKeyData from these
+        // values when authentication finishes. Idempotent across the SASL
+        // round trips.
+        client.set_pid_and_secret_key(self.key.pid(), self.key.secret_key());
+        self.inner.on_startup(client, message).await
+    }
+}
+
+/// CancelRequest: cancel the statement running on the connection that owns
+/// the `(pid, secret)` pair; anything else is dropped without a reply, as
+/// PostgreSQL does (pgwire closes the cancel connection either way).
+struct StatementCancelHandler;
+
+#[async_trait]
+impl CancelHandler for StatementCancelHandler {
+    async fn on_cancel_request(&self, request: CancelRequest) {
+        if crate::stmtctl::cancel(request.pid, &request.secret_key) {
+            info!(pid = request.pid, "cancel request: statement cancelled");
+        }
+    }
+}
+
 /// Whether a startup error is a credentials rejection, as opposed to a
 /// protocol/IO error. Two shapes reach here: an unknown user is rejected by
 /// our auth source with SQLSTATE 28P01 (`pgauth::auth_failed`), and a wrong
@@ -212,23 +258,31 @@ impl PgWireServerHandlers for IcegresHandlerFactory {
     }
 
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
-        match &self.auth {
+        let inner = match &self.auth {
             Some(source) => {
                 let auth_db = source.clone();
-                Arc::new(IcegresStartupHandler::Scram(
+                IcegresStartupHandler::Scram(
                     SASLAuthStartupHandler::new(
                         Arc::new(DefaultServerParameterProvider::default()),
                     )
                     .with_scram(ScramAuth::new(auth_db)),
                     self.throttle.clone(),
-                ))
+                )
             }
-            None => Arc::new(IcegresStartupHandler::Open(AcceptAllStartupHandler)),
-        }
+            None => IcegresStartupHandler::Open(AcceptAllStartupHandler),
+        };
+        Arc::new(KeyedStartupHandler {
+            inner,
+            key: crate::stmtctl::ConnKey::register(),
+        })
     }
 
     fn error_handler(&self) -> Arc<impl ErrorHandler> {
         Arc::new(LoggingErrorHandler)
+    }
+
+    fn cancel_handler(&self) -> Arc<impl CancelHandler> {
+        Arc::new(StatementCancelHandler)
     }
 }
 
@@ -964,3 +1018,7 @@ pub async fn spawn_health_listener(
     });
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "stmtctl_wire_tests.rs"]
+mod stmtctl_wire_tests;

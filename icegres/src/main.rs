@@ -53,6 +53,7 @@ mod seed;
 /// Shared low-level segment/frame machinery (factored from `tail.rs`; also
 /// compiled into the `icekeeperd` binary).
 mod segment;
+mod stmtctl;
 mod tail;
 mod tail_pg;
 mod tail_quorum;
@@ -1569,6 +1570,16 @@ async fn run_serve(opts: &CatalogOpts, host: &str, port: u16, serve_opts: ServeO
     let authorizer = build_authorizer(&serve_opts.authz_file, serve_opts.auth_file.is_some())?;
 
     let txn_registry = Arc::new(TxnRegistry::from_env()?);
+    // Whole-statement deadline default (stmtctl.rs). Refuse a malformed
+    // value at boot rather than silently running unbounded.
+    let statement_timeout_ms = stmtctl::env_default_ms().map_err(anyhow::Error::msg)?;
+    if statement_timeout_ms > 0 {
+        info!(
+            statement_timeout_ms,
+            "pgwire statements are bounded by default ({})",
+            stmtctl::STATEMENT_TIMEOUT_ENV
+        );
+    }
     // Keep a handle for the graceful-shutdown flush before the buffer is moved
     // into the hook chain.
     let shutdown_buffer = write_buffer.clone();
@@ -1601,6 +1612,7 @@ async fn run_serve(opts: &CatalogOpts, host: &str, port: u16, serve_opts: ServeO
         serve_opts.read_only,
         authorizer,
         serve_opts.freshness_ms > 0,
+        statement_timeout_ms,
     );
 
     info!(listen_addr = %format!("{host}:{port}"), "starting pgwire server");
@@ -1647,7 +1659,10 @@ async fn run_serve(opts: &CatalogOpts, host: &str, port: u16, serve_opts: ServeO
 ///    also PK-enforced autocommit INSERT. Replaces the upstream
 ///    `TransactionStatementHook`, whose BEGIN/COMMIT were accepted but
 ///    non-transactional.
-/// 5. `SetShowHook` — upstream SET/SHOW handling.
+/// 5. [`stmtctl::StatementTimeoutHook`] — `SET`/`SHOW statement_timeout`
+///    (the whole-statement deadline the wire handlers enforce), ahead of
+///    upstream's handling, which bounded planning only. Then `SetShowHook`,
+///    upstream SET/SHOW handling for every other setting.
 /// 6. [`dml::DmlHook`] — autocommit copy-on-write UPDATE/DELETE.
 /// 7. [`compat::InsertTagHook`] — fall-through: plain autocommit INSERTs get
 ///    a proper `INSERT 0 n` command tag on the extended protocol (SPEC A9,
@@ -1670,6 +1685,7 @@ fn query_hooks(
     read_only: bool,
     authorizer: Option<authz::SharedAuthorizer>,
     plan_cache: bool,
+    statement_timeout_ms: u64,
 ) -> Vec<Arc<dyn QueryHook>> {
     let mut hooks: Vec<Arc<dyn QueryHook>> = Vec::with_capacity(8);
     // Observe-only: count every wire statement (falls through, never changes
@@ -1709,6 +1725,9 @@ fn query_hooks(
         engine.clone(),
         catalog,
         write_buffer,
+    )));
+    hooks.push(Arc::new(stmtctl::StatementTimeoutHook::new(
+        statement_timeout_ms,
     )));
     hooks.push(Arc::new(SetShowHook));
     hooks.push(Arc::new(dml::DmlHook::new(engine)));

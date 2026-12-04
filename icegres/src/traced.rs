@@ -20,6 +20,11 @@
 //! * `icegres_query_duration_ms_total` (÷ `queries_total` = average latency),
 //! * and an in-flight registry that `drain_connections` dumps on shutdown so a
 //!   query still running past the grace period is named, not just counted.
+//!
+//! It is also where every wire statement is bounded (stmtctl.rs): `on_query`,
+//! `on_parse` and `on_execute` run pgwire's own default implementation —
+//! which plans, executes AND streams the rows to the socket — under the
+//! statement deadline and the connection's cancel signal.
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -31,15 +36,19 @@ use async_trait::async_trait;
 use datafusion_postgres::pgwire::api::portal::Portal;
 use datafusion_postgres::pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use datafusion_postgres::pgwire::api::results::Response;
+use datafusion_postgres::pgwire::api::stmt::{QueryParser as _, StoredStatement};
 use datafusion_postgres::pgwire::api::store::PortalStore;
-use datafusion_postgres::pgwire::api::{ClientInfo, ClientPortalStore};
+use datafusion_postgres::pgwire::api::{ClientInfo, ClientPortalStore, Type, DEFAULT_NAME};
 use datafusion_postgres::pgwire::error::{PgWireError, PgWireResult};
+use datafusion_postgres::pgwire::messages::extendedquery::{Execute, Parse, ParseComplete};
+use datafusion_postgres::pgwire::messages::simplequery::Query;
 use datafusion_postgres::pgwire::messages::PgWireBackendMessage;
 use datafusion_postgres::DfSessionService;
-use futures::Sink;
-use tracing::{debug, warn};
+use futures::{Sink, SinkExt as _};
+use tracing::{debug, info, warn};
 
 use crate::metrics::metrics;
+use crate::stmtctl;
 
 /// One executing query in the in-flight registry.
 struct Entry {
@@ -175,6 +184,9 @@ pub struct TracedService {
     /// The extended-protocol parser with the same pre-rewrite, built once.
     asof_parser: Arc<crate::asof::AsOfParser>,
     slow_ms: u64,
+    /// `ICEGRES_STATEMENT_TIMEOUT_MS`: the deadline of a session that did
+    /// not `SET statement_timeout` (0 = none). Validated at boot.
+    default_timeout_ms: u64,
 }
 
 impl TracedService {
@@ -194,12 +206,50 @@ impl TracedService {
             asof,
             asof_parser,
             slow_ms,
+            default_timeout_ms: stmtctl::env_default_ms().unwrap_or(0),
         }
     }
+
+    /// Override the server-wide statement deadline (tests).
+    #[cfg(test)]
+    pub fn with_statement_timeout_ms(mut self, ms: u64) -> Self {
+        self.default_timeout_ms = ms;
+        self
+    }
+
+    /// The connection's backend pid (the cancel key) and the deadline of its
+    /// next statement.
+    fn limits<C: ClientInfo>(&self, client: &C) -> (i32, Option<Duration>) {
+        (
+            client.pid_and_secret_key().0,
+            stmtctl::effective(client.metadata(), self.default_timeout_ms),
+        )
+    }
+}
+
+/// Map an interrupted statement to its SQLSTATE 57014 error. pgwire's error
+/// path then answers ReadyForQuery (simple) or skips to Sync (extended) and
+/// marks an open transaction failed, as PostgreSQL does.
+fn interrupted<T>(res: Result<PgWireResult<T>, stmtctl::Interrupt>) -> PgWireResult<T> {
+    res.unwrap_or_else(|why| {
+        info!(reason = ?why, "statement interrupted");
+        Err(why.error())
+    })
 }
 
 #[async_trait]
 impl SimpleQueryHandler for TracedService {
+    async fn on_query<C>(&self, client: &mut C, query: Query) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        // A multi-statement string is bounded as one unit.
+        let (pid, timeout) = self.limits(client);
+        interrupted(stmtctl::run(pid, timeout, self._on_query(client, query)).await)
+    }
+
     async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -227,6 +277,63 @@ impl ExtendedQueryHandler for TracedService {
         self.asof_parser.clone()
     }
 
+    /// pgwire's default Parse (there is no `_on_parse` to call), bounded:
+    /// parsing plans the statement, which can read catalog metadata.
+    async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let (pid, timeout) = self.limits(client);
+        let parse = async {
+            // StoredStatement::parse is crate-private upstream; same steps.
+            let types: Vec<Option<Type>> = message
+                .type_oids
+                .iter()
+                .map(|oid| Type::from_oid(*oid))
+                .collect();
+            let statement = self
+                .query_parser()
+                .parse_sql(client, &message.query, &types)
+                .await?;
+            let id = message
+                .name
+                .clone()
+                .unwrap_or_else(|| DEFAULT_NAME.to_owned());
+            client
+                .portal_store()
+                .put_statement(Arc::new(StoredStatement::new(id, statement, types)));
+            client
+                .send(PgWireBackendMessage::ParseComplete(ParseComplete::new()))
+                .await?;
+            Ok(())
+        };
+        interrupted(stmtctl::run(pid, timeout, parse).await)
+    }
+
+    async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let (pid, timeout) = self.limits(client);
+        let portal = message
+            .name
+            .clone()
+            .unwrap_or_else(|| DEFAULT_NAME.to_owned());
+        let res = stmtctl::run(pid, timeout, self._on_execute(client, message)).await;
+        if res.is_err() {
+            // The portal's stream was dropped mid-way: a later Execute must
+            // not find a half-consumed portal.
+            client.portal_store().rm_portal(&portal);
+        }
+        interrupted(res)
+    }
+
     async fn do_query<C>(
         &self,
         client: &mut C,
@@ -243,7 +350,7 @@ impl ExtendedQueryHandler for TracedService {
         ExtendedQueryHandler::do_query(self.inner.as_ref(), client, portal, max_rows).await
     }
 
-    // do_describe_statement / do_describe_portal / on_parse are inherited from
-    // the trait defaults exactly as DfSessionService uses them (they only need
-    // `query_parser`, which we delegate) — no metadata round trip is timed.
+    // do_describe_statement / do_describe_portal are inherited from the trait
+    // defaults exactly as DfSessionService uses them (they only read the plan
+    // Parse stored) — no metadata round trip is timed or bounded.
 }

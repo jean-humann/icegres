@@ -75,7 +75,11 @@ pub async fn connect_catalog(opts: &CatalogOpts) -> Result<Arc<dyn Catalog>> {
                 opts.catalog_uri, opts.warehouse
             )
         })?;
-    Ok(Arc::new(catalog))
+    // Catalog writes are statement commit points (stmtctl.rs): a statement
+    // deadline or cancel never abandons one in flight.
+    Ok(Arc::new(crate::stmtctl::CommitMarkingCatalog(Arc::new(
+        catalog,
+    ))))
 }
 
 /// Literal Iceberg REST prop keys the pinned `iceberg-catalog-rest 0.9.1`
