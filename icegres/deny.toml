@@ -31,13 +31,13 @@ ignore = [
   # use chrono for their temporal types and every release still depends on it.
   "RUSTSEC-2026-0543", # chrono unmaintained — via arrow 57 / datafusion 52 / iceberg 0.9.1; upstream: apache/arrow-rs#9183
   "RUSTSEC-2026-0555", # chrono-tz unmaintained — via arrow-array/arrow-cast timezone support; same upstream migration (apache/arrow-rs#9183)
-  "RUSTSEC-2026-0542", # humantime unmaintained (wraps chrono) — via object_store 0.12, which every 0.12/0.13 release requires; upstream: apache/arrow-rs-object-store#909
+  "RUSTSEC-2026-0542", # humantime unmaintained — required by object_store 0.12 (every 0.12/0.13 release depends on it); upstream: apache/arrow-rs-object-store#909
 ]
 
 [licenses]
 version = 2
 confidence-threshold = 0.9
-# The complete set of SPDX identifiers appearing across the 529-package graph.
+# The complete set of SPDX identifiers appearing across the 532-package graph.
 # A new dependency under any license NOT listed here fails the gate.
 allow = [
   "Apache-2.0",

@@ -207,7 +207,7 @@ reviewer confirms cannot propagate corrupt invariant state.
 iceberg-rust for. `cargo deny check` passes (advisories, licenses, bans,
 sources) and is a gate.
 
-- **Licenses**: an explicit allowlist covering the actual 529-package graph
+- **Licenses**: an explicit allowlist covering the actual 532-package graph
   (Apache-2.0, MIT, the BSD family, ISC, Zlib, Unicode-3.0, MPL-2.0,
   CDLA-Permissive-2.0, and the handful of single-package permissive licenses
   it pulls in). Any new dependency under a license not on the list fails the
