@@ -90,6 +90,7 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
 use base64::Engine as _;
 use datafusion::common::{ParamValues, ScalarValue};
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::{DataFrame, SessionContext};
 use futures::{stream, Stream, StreamExt, TryStreamExt};
 use prost::Message;
@@ -835,6 +836,12 @@ struct StashOwner {
 struct CheckedSql {
     sql: String,
     stmts: Vec<sqlparser::ast::Statement>,
+    /// The planning state for the principal the statement was checked for:
+    /// the session's state, seen through [`authz::ReadableCatalogList`]
+    /// when an authorizer is configured, so metadata the statement
+    /// enumerates (`information_schema`, `SHOW TABLES`) lists only what that
+    /// principal may read. Every planning path plans through this state.
+    state: SessionState,
 }
 
 impl CheckedSql {
@@ -919,20 +926,19 @@ impl FlightPlanner {
     /// `plan_cache_hit`. The DoGet/execution path.
     async fn physical_plan(
         &self,
-        ctx: &SessionContext,
         checked: &CheckedSql,
         stage: &'static str,
     ) -> Result<Arc<dyn ExecutionPlan>, Status> {
         let timing = crate::timing::enabled();
         let t = timing.then(Instant::now);
-        let state = ctx.state();
+        let state = &checked.state;
         // Keyed by the text: one string always parses (Postgres dialect) to
         // one AST, so the cached plan is this checked AST's plan.
-        let key = PlanKey::from_state(&state, checked.sql.clone());
+        let key = PlanKey::from_state(state, checked.sql.clone());
         if let Some((logical, tables)) = self.plans.lookup(&key) {
             // A commit racing physical planning — or a cached plan that no
             // longer physical-plans — re-plans from the statement below.
-            match plancache::physical_plan(&state, &logical).await {
+            match plancache::physical_plan(state, &logical).await {
                 Ok(plan) if plancache::versions_current(&tables) => {
                     if let Some(t) = t {
                         crate::timing::record("plan_cache_hit", t.elapsed());
@@ -953,7 +959,7 @@ impl FlightPlanner {
         // Cacheability + versions BEFORE planning further …
         let tables_before = plancache::analyze(&logical);
         let optimized = state.optimize(&logical).map_err(planning_failed)?;
-        let plan = plancache::physical_plan(&state, &optimized)
+        let plan = plancache::physical_plan(state, &optimized)
             .await
             .map_err(planning_failed)?;
         // … and UNCHANGED after (a write/refresh racing the planning window
@@ -985,13 +991,12 @@ impl FlightPlanner {
     /// catalog check lives.
     async fn plan_for_schema(
         &self,
-        ctx: &SessionContext,
         checked: &CheckedSql,
     ) -> Result<(SchemaRef, Option<StashedPlan>), Status> {
         let timing = crate::timing::enabled();
         let t = timing.then(Instant::now);
-        let state = ctx.state();
-        let key = PlanKey::from_state(&state, checked.sql.clone());
+        let state = &checked.state;
+        let key = PlanKey::from_state(state, checked.sql.clone());
         if let Some((plan, tables)) = self.plans.lookup(&key) {
             if let Some(t) = t {
                 crate::timing::record("plan_cache_hit", t.elapsed());
@@ -1086,15 +1091,13 @@ impl FlightPlanner {
     /// statement through the plan cache.
     async fn ticket_plan(
         &self,
-        ctx: &SessionContext,
         stashed: Option<StashedPlan>,
         checked: &CheckedSql,
     ) -> Result<Arc<dyn ExecutionPlan>, Status> {
         if let Some(stashed) = stashed.and_then(StashedPlan::take_if_valid) {
             let t = crate::timing::enabled().then(Instant::now);
-            let state = ctx.state();
             // A plan that no longer physical-plans is a miss like any other.
-            if let Ok(plan) = plancache::physical_plan(&state, &stashed.plan).await {
+            if let Ok(plan) = plancache::physical_plan(&checked.state, &stashed.plan).await {
                 if plancache::versions_current(&stashed.tables) {
                     if let Some(t) = t {
                         crate::timing::record("flight_doget_stash_hit", t.elapsed());
@@ -1106,7 +1109,7 @@ impl FlightPlanner {
         // Miss (version mismatch/expired/evicted/retried/foreign ticket):
         // re-plan — via the reusable SQL-keyed cache in freshness mode, from
         // scratch otherwise.
-        self.physical_plan(ctx, checked, "flight_doget_plan").await
+        self.physical_plan(checked, "flight_doget_plan").await
     }
 }
 
@@ -1211,6 +1214,7 @@ impl FlightSqlServiceImpl {
         let checked = CheckedSql {
             sql: sql.to_string(),
             stmts,
+            state: self.planning_state(principal),
         };
         let stmts = &checked.stmts;
 
@@ -1242,6 +1246,7 @@ impl FlightSqlServiceImpl {
                 .map_err(|e| Status::permission_denied(e.to_string()))?;
             let user = principal.as_deref().unwrap_or("");
             for stmt in stmts {
+                Self::check_system_schema_reads(stmt, &self.default_namespace)?;
                 match authorizer.authorize_sql(user, stmt, &self.default_namespace) {
                     authz::Decision::Allow => {}
                     authz::Decision::Unsupported(reason) => {
@@ -1263,6 +1268,55 @@ impl FlightSqlServiceImpl {
             }
         }
         Ok(checked)
+    }
+
+    /// The state a statement checked for `principal` is planned with. With
+    /// an authorizer, the session's catalogs are seen through
+    /// [`authz::ReadableCatalogList`], so `information_schema` rows obey the
+    /// same ReadData decision as [`Self::discoverable`] (GetTables). Open
+    /// mode plans against the shared state, as before.
+    fn planning_state(&self, principal: &Option<String>) -> SessionState {
+        let state = self.ctx.state();
+        let Some(authorizer) = &self.authorizer else {
+            return state;
+        };
+        let view = authz::ReadableCatalogList::new(
+            state.catalog_list().clone(),
+            authorizer.clone(),
+            principal.clone().unwrap_or_default(),
+        );
+        SessionStateBuilder::new_from_existing(state)
+            .with_catalog_list(Arc::new(view))
+            .build()
+    }
+
+    /// With an authorizer, the system-schema reads Flight cannot serve per
+    /// principal. `pg_catalog`'s emulation enumerates the unfiltered
+    /// catalogs, so it is refused outright (it exists only on the tail-api
+    /// listener, which shares pgwire's session). `information_schema` is
+    /// filtered for reads planned through [`Self::planning_state`], but a
+    /// write runs through the write engine's own planning, so a write that
+    /// reads it (`INSERT … SELECT … FROM information_schema.tables`) is
+    /// refused rather than copying unfiltered names into a table.
+    fn check_system_schema_reads(
+        stmt: &sqlparser::ast::Statement,
+        default_namespace: &str,
+    ) -> Result<(), Status> {
+        let schemas = authz::system_schema_reads(stmt, default_namespace)
+            .map_err(|e| Status::permission_denied(e.to_string()))?;
+        if schemas.iter().any(|s| s == "pg_catalog") {
+            return Err(Status::permission_denied(
+                "pg_catalog is not served over Flight SQL when authorization is \
+                 enabled; use GetCatalogs/GetDbSchemas/GetTables or information_schema",
+            ));
+        }
+        if !schemas.is_empty() && !authz::is_read_only(stmt) {
+            return Err(Status::permission_denied(
+                "a write cannot read information_schema over Flight SQL when \
+                 authorization is enabled",
+            ));
+        }
+        Ok(())
     }
 
     /// Gate a tail-API read (which carries no SQL statement) as a read on
@@ -1297,14 +1351,7 @@ impl FlightSqlServiceImpl {
             if let Some(authorizer) = &self.authorizer {
                 let user = principal.as_deref().unwrap_or("");
                 tables.retain(|table| {
-                    let target = TableRef {
-                        namespace: schema_name.clone(),
-                        table: table.clone(),
-                    };
-                    matches!(
-                        authorizer.check(user, AuthzAction::ReadData, &target),
-                        authz::Decision::Allow
-                    )
+                    authz::may_read(authorizer.as_ref(), user, &schema_name, table)
                 });
                 if tables.is_empty() {
                     continue;
@@ -1341,9 +1388,8 @@ impl FlightSqlServiceImpl {
     /// Plan the checked statement to a DataFrame — `SessionContext::sql`
     /// minus its own parse: the AST `check_sql` gated is the AST planned.
     async fn plan(&self, checked: &CheckedSql) -> Result<DataFrame, Status> {
-        let logical = self
-            .ctx
-            .state()
+        let logical = checked
+            .state
             .statement_to_plan(checked.df_statement()?)
             .await
             .map_err(|e| Status::invalid_argument(format!("planning failed: {e}")))?;
@@ -1835,7 +1881,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
                 // TTL/eviction/restart degrades to a re-plan); ineligible
                 // statements (default mode, overlays, volatile shapes) get a
                 // raw-SQL ticket so DoGet always re-plans them against fresh state.
-                let (schema, pinned) = self.planner.plan_for_schema(&self.ctx, &checked).await?;
+                let (schema, pinned) = self.planner.plan_for_schema(&checked).await?;
                 let statement_handle = match pinned {
                     Some(entry) => {
                         let owner = StashOwner {
@@ -1894,10 +1940,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
                 let stashed = handle
                     .as_deref()
                     .and_then(|h| self.planner.take_stashed(h, &owner));
-                let plan = self
-                    .planner
-                    .ticket_plan(&self.ctx, stashed, &checked)
-                    .await?;
+                let plan = self.planner.ticket_plan(stashed, &checked).await?;
                 Ok(Response::new(self.plan_to_stream(plan).await?))
             })
             .await?;
@@ -1943,7 +1986,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
                     // (freshness-mode eligible); otherwise DoGet re-plans against
                     // fresh state. A statement plan_for_schema cannot plan at all
                     // falls back to the upstream logical pass for the schema.
-                    match self.planner.plan_for_schema(&self.ctx, &checked).await {
+                    match self.planner.plan_for_schema(&checked).await {
                         Ok((schema, pinned)) => (schema, pinned),
                         Err(_) => {
                             let df = self.plan(&checked).await?;
@@ -2104,10 +2147,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
                     // (the double-planning fix) — only if every planned table is
                     // still at its plan-time version; a mismatch or TTL expiry
                     // re-plans instead.
-                    let plan = self
-                        .planner
-                        .ticket_plan(&self.ctx, stashed, &checked)
-                        .await?;
+                    let plan = self.planner.ticket_plan(stashed, &checked).await?;
                     return Ok(Response::new(self.plan_to_stream(plan).await?));
                 } else if checked.single_dml()?.is_some() {
                     return Err(Status::unimplemented(
@@ -4495,6 +4535,90 @@ mod tests {
         assert!(schemas.contains(&"hidden".to_string()), "{schemas:?}");
         assert!(tables.contains(&"demo.secret".to_string()), "{tables:?}");
         assert!(tables.contains(&"hidden.t".to_string()), "{tables:?}");
+    }
+
+    /// `information_schema` over Flight SQL lists what `GetTables` lists:
+    /// alice (read on `demo.allowed` only) sees neither the denied table next
+    /// to it nor a schema holding only denied tables, through the statement
+    /// flow and the prepared flow alike. `pg_catalog`, which cannot be
+    /// filtered per principal, is refused, and so is a write that reads
+    /// `information_schema`. Open mode still lists everything.
+    #[tokio::test]
+    async fn flight_information_schema_lists_only_what_the_caller_may_read() {
+        use datafusion::catalog::{MemTable, MemorySchemaProvider};
+        let ctx = wire_ctx(crate::context::session_config(Some(1)).unwrap());
+        let hidden_schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(
+            "ssn",
+            arrow::datatypes::DataType::Utf8,
+            true,
+        )]));
+        ctx.catalog(CATALOG_NAME)
+            .unwrap()
+            .register_schema("hidden", Arc::new(MemorySchemaProvider::new()))
+            .unwrap();
+        ctx.register_table(
+            datafusion::common::TableReference::partial("hidden", "t"),
+            Arc::new(MemTable::try_new(hidden_schema, vec![vec![]]).unwrap()),
+        )
+        .unwrap();
+
+        const COLUMNS: &str = "SELECT table_schema || '.' || table_name || '.' || column_name \
+             FROM information_schema.columns WHERE table_schema IN ('demo', 'hidden') ORDER BY 1";
+        const TABLES: &str = "SELECT table_schema || '.' || table_name \
+             FROM information_schema.tables WHERE table_schema IN ('demo', 'hidden') ORDER BY 1";
+        const SCHEMAS: &str = "SELECT schema_name FROM information_schema.schemata \
+             WHERE schema_name IN ('demo', 'hidden') ORDER BY 1";
+
+        let svc = wire_service(
+            ctx.clone(),
+            Some(Arc::new(TwoUsers)),
+            Some(Arc::new(ReadAllowedOnly)),
+            false,
+        )
+        .await;
+        let channel = serve_in_process(svc).await;
+        let mut alice = client_as(&channel, Some("alice"));
+        for (sql, expected) in [
+            (COLUMNS, vec!["demo.allowed.a"]),
+            (TABLES, vec!["demo.allowed"]),
+            (SCHEMAS, vec!["demo"]),
+        ] {
+            let info = alice.execute(sql.into(), None).await.unwrap();
+            let rows = fetch(&mut alice, info).await.unwrap();
+            assert_eq!(rows, expected, "statement flow leaked: {sql}");
+
+            let mut prepared = alice.prepare(sql.into(), None).await.unwrap();
+            let info = prepared.execute().await.unwrap();
+            let rows = fetch(&mut alice, info).await.unwrap();
+            assert_eq!(rows, expected, "prepared flow leaked: {sql}");
+        }
+
+        let refused = alice
+            .execute("SELECT relname FROM pg_catalog.pg_class".into(), None)
+            .await
+            .expect_err("pg_catalog must be refused with an authorizer");
+        let refused = refused.to_string();
+        assert!(refused.contains("pg_catalog is not served"), "{refused}");
+
+        let refused = alice
+            .execute_update(
+                "INSERT INTO demo.allowed SELECT count(*) FROM information_schema.tables".into(),
+                None,
+            )
+            .await
+            .expect_err("a write reading information_schema must be refused");
+        assert!(
+            refused.to_string().contains("information_schema"),
+            "{refused}"
+        );
+
+        // Open mode: no authorizer, nothing filtered.
+        let svc = wire_service(ctx, None, None, false).await;
+        let channel = serve_in_process(svc).await;
+        let mut anyone = client_as(&channel, None);
+        let info = anyone.execute(TABLES.into(), None).await.unwrap();
+        let rows = fetch(&mut anyone, info).await.unwrap();
+        assert_eq!(rows, vec!["demo.allowed", "demo.secret", "hidden.t"]);
     }
 
     // -----------------------------------------------------------------

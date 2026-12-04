@@ -26,11 +26,13 @@ async fn reference(ctx: &SessionContext, sql: &str) -> String {
 }
 
 /// `sql` as [`FlightSqlServiceImpl::check_sql`] hands it on (no gate is
-/// configured in these tests): the text plus its PostgreSQL-dialect AST.
-fn checked(sql: &str) -> CheckedSql {
+/// configured in these tests): the text, its PostgreSQL-dialect AST and
+/// `ctx`'s state to plan it with.
+fn checked(ctx: &SessionContext, sql: &str) -> CheckedSql {
     CheckedSql {
         sql: sql.to_string(),
         stmts: Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap(),
+        state: ctx.state(),
     }
 }
 
@@ -58,9 +60,9 @@ async fn assert_doget_repeatable(ns: &str, sql: &str) {
     let ctx = fixture(ns).await;
     let planner = FlightPlanner::from_env();
     let expected = reference(&ctx, sql).await;
-    let checked = checked(sql);
+    let checked = checked(&ctx, sql);
 
-    let (schema, pinned) = planner.plan_for_schema(&ctx, &checked).await.unwrap();
+    let (schema, pinned) = planner.plan_for_schema(&checked).await.unwrap();
     let pinned = pinned.expect("a freshness-mode SELECT is pinned for its DoGet");
     let handle = planner.stash_plan(owner(sql), pinned);
     assert_eq!(planner.plans.len(), 1, "GetFlightInfo caches the plan");
@@ -72,7 +74,7 @@ async fn assert_doget_repeatable(ns: &str, sql: &str) {
             fetch == 1,
             "the stash handle is one-shot"
         );
-        let plan = planner.ticket_plan(&ctx, stashed, &checked).await.unwrap();
+        let plan = planner.ticket_plan(stashed, &checked).await.unwrap();
         assert_eq!(
             columns(&plan.schema()),
             columns(&schema),
@@ -81,7 +83,7 @@ async fn assert_doget_repeatable(ns: &str, sql: &str) {
         assert_eq!(run(&ctx, plan).await, expected, "ticket DoGet #{fetch}");
     }
     for fetch in 1..=3 {
-        let plan = planner.ticket_plan(&ctx, None, &checked).await.unwrap();
+        let plan = planner.ticket_plan(None, &checked).await.unwrap();
         assert_eq!(run(&ctx, plan).await, expected, "raw-SQL DoGet #{fetch}");
     }
     assert_eq!(planner.plans.len(), 1);
@@ -119,12 +121,12 @@ async fn prepared_statement_executed_twice_is_correct() {
     let planner = FlightPlanner::from_env();
     let sql = q21_shape(ns);
     let expected = reference(&ctx, &sql).await;
-    let checked = checked(&sql);
-    let (_, mut create_time_plan) = planner.plan_for_schema(&ctx, &checked).await.unwrap();
+    let checked = checked(&ctx, &sql);
+    let (_, mut create_time_plan) = planner.plan_for_schema(&checked).await.unwrap();
     assert!(create_time_plan.is_some());
     for execute in 1..=2 {
         let plan = planner
-            .ticket_plan(&ctx, create_time_plan.take(), &checked)
+            .ticket_plan(create_time_plan.take(), &checked)
             .await
             .unwrap();
         assert_eq!(run(&ctx, plan).await, expected, "execute #{execute}");
@@ -164,29 +166,29 @@ async fn flight_planner_plans_the_checked_ast_not_the_text() {
         "a Generic re-parse of the text sees the two-row UNION"
     );
     let planner = FlightPlanner::from_env();
-    let checked = checked(DIALECT_SPLIT);
+    let checked = checked(&ctx, DIALECT_SPLIT);
     assert_eq!(checked.stmts.len(), 1);
 
-    let plan = planner.physical_plan(&ctx, &checked, "test").await.unwrap();
+    let plan = planner.physical_plan(&checked, "test").await.unwrap();
     assert_eq!(
         rows(&ctx, plan).await,
         1,
         "physical_plan re-parsed the text"
     );
 
-    let (_, pinned) = planner.plan_for_schema(&ctx, &checked).await.unwrap();
+    let (_, pinned) = planner.plan_for_schema(&checked).await.unwrap();
     let pinned = pinned.expect("a table-less SELECT is pinned");
     let handle = planner.stash_plan(owner(DIALECT_SPLIT), pinned);
     let stashed = planner.take_stashed(&handle, &owner(DIALECT_SPLIT));
     assert!(stashed.is_some());
-    let plan = planner.ticket_plan(&ctx, stashed, &checked).await.unwrap();
+    let plan = planner.ticket_plan(stashed, &checked).await.unwrap();
     assert_eq!(
         rows(&ctx, plan).await,
         1,
         "plan_for_schema re-parsed the text"
     );
 
-    let plan = planner.ticket_plan(&ctx, None, &checked).await.unwrap();
+    let plan = planner.ticket_plan(None, &checked).await.unwrap();
     assert_eq!(rows(&ctx, plan).await, 1, "ticket_plan re-parsed the text");
 }
 
@@ -197,7 +199,7 @@ async fn flight_planner_stash_is_bound_to_its_owner() {
     let ctx = SessionContext::new();
     let planner = FlightPlanner::from_env();
     let sql = "SELECT 'alice-only' AS v";
-    let (_, pinned) = planner.plan_for_schema(&ctx, &checked(sql)).await.unwrap();
+    let (_, pinned) = planner.plan_for_schema(&checked(&ctx, sql)).await.unwrap();
     let alice = StashOwner {
         sql: sql.to_string(),
         principal: Some("alice".to_string()),

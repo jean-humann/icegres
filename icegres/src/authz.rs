@@ -29,6 +29,11 @@
 //! `information_schema` reads, `SET`/`SHOW`, and transaction-control
 //! statements are session/metadata operations and are always allowed — the
 //! same split Lakekeeper draws between catalog data actions and metadata.
+//! What those views list is a separate question: Flight SQL plans against a
+//! [`ReadableCatalogList`], so its `information_schema` names only the tables
+//! the caller may read, and it refuses `pg_catalog`. pgwire's views are not
+//! filtered: they name every table (never its rows) to any authenticated
+//! user.
 //!
 //! # Backend seam
 //!
@@ -362,11 +367,37 @@ fn is_system_schema(ns: &str) -> bool {
 /// Enumerate every data access before any execution-capable planning call.
 /// Unknown statement and relation forms fail closed when grants are enabled.
 pub fn required_checks(stmt: &Statement, default_ns: &str) -> Result<Vec<(Action, TableRef)>> {
+    let mut checks = all_checks(stmt, default_ns)?;
+    // Only metadata READS are exempt. A write to a metadata-named schema
+    // must never bypass grants through this exception.
+    checks.retain(|(action, t)| *action != Action::ReadData || !is_system_schema(&t.namespace));
+    Ok(checks)
+}
+
+/// The system schemas (`pg_catalog`, `information_schema`) `stmt` reads,
+/// deduplicated. [`required_checks`] exempts these reads from grants; a
+/// listener that cannot serve a per-principal view of a system schema uses
+/// this to refuse the read instead.
+pub fn system_schema_reads(stmt: &Statement, default_ns: &str) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for (action, target) in all_checks(stmt, default_ns)? {
+        if action == Action::ReadData
+            && is_system_schema(&target.namespace)
+            && !out.contains(&target.namespace)
+        {
+            out.push(target.namespace);
+        }
+    }
+    Ok(out)
+}
+
+/// Every (action, table) a statement touches, system-schema reads included.
+fn all_checks(stmt: &Statement, default_ns: &str) -> Result<Vec<(Action, TableRef)>> {
     let mut checks = Vec::new();
     match stmt {
         Statement::Query(q) => collect_reads(q.as_ref(), default_ns, &mut checks)?,
         Statement::Explain { statement, .. } => {
-            checks.extend(required_checks(statement, default_ns)?);
+            checks.extend(all_checks(statement, default_ns)?);
         }
         Statement::Insert(insert) => {
             let TableObject::TableName(name) = &insert.table else {
@@ -501,9 +532,6 @@ pub fn required_checks(stmt: &Statement, default_ns: &str) -> Result<Vec<(Action
         | Statement::Rollback { .. } => collect_reads(stmt, default_ns, &mut checks)?,
         _ => bail!("statement form is not supported with table grants"),
     }
-    // Only metadata READS are exempt. A write to a metadata-named schema
-    // must never bypass grants through this exception.
-    checks.retain(|(action, t)| *action != Action::ReadData || !is_system_schema(&t.namespace));
     Ok(checks)
 }
 
@@ -811,6 +839,238 @@ pub fn check_namespace(ctx: &SessionContext, default_ns: &str) -> Result<()> {
 /// Shared authorizer handle used by the hook and the Flight SQL path.
 pub type SharedAuthorizer = Arc<dyn Authorizer>;
 
+/// Whether `principal` may read `namespace.table` — the ReadData decision a
+/// `SELECT` on that table gets, used to decide what metadata may list it.
+pub fn may_read(
+    authorizer: &dyn Authorizer,
+    principal: &str,
+    namespace: &str,
+    table: &str,
+) -> bool {
+    let target = TableRef {
+        namespace: namespace.to_string(),
+        table: table.to_string(),
+    };
+    matches!(
+        authorizer.check(principal, Action::ReadData, &target),
+        Decision::Allow
+    )
+}
+
+/// A per-principal view of a session's catalogs for metadata enumeration.
+///
+/// DataFusion builds `information_schema` (and `SHOW TABLES`/`SHOW COLUMNS`,
+/// which it rewrites into `information_schema` queries) by walking
+/// `catalog_names` → `schema_names` → `table_names` of the session's catalog
+/// list. Planning against this view instead of the shared list makes those
+/// rows obey the same ReadData decision as a `SELECT` (and as Flight SQL
+/// `GetTables`): a table is listed only when the principal may read it, and a
+/// schema only when it lists a table. `pg_catalog` is hidden entirely: its
+/// emulation keeps its own handle on the unfiltered catalogs, so it cannot be
+/// filtered per principal here.
+///
+/// Only enumeration is filtered. Looking a table up by name (`schema`,
+/// `table`, `table_exist`) is delegated unchanged, so planning a statement
+/// resolves exactly the providers it would without the view — authorization
+/// of the statement itself stays [`Authorizer::authorize_sql`]'s job.
+pub struct ReadableCatalogList {
+    inner: Arc<dyn datafusion::catalog::CatalogProviderList>,
+    authorizer: SharedAuthorizer,
+    principal: String,
+}
+
+impl ReadableCatalogList {
+    pub fn new(
+        inner: Arc<dyn datafusion::catalog::CatalogProviderList>,
+        authorizer: SharedAuthorizer,
+        principal: String,
+    ) -> Self {
+        Self {
+            inner,
+            authorizer,
+            principal,
+        }
+    }
+}
+
+impl fmt::Debug for ReadableCatalogList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadableCatalogList")
+            .field("principal", &self.principal)
+            .finish_non_exhaustive()
+    }
+}
+
+impl datafusion::catalog::CatalogProviderList for ReadableCatalogList {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn register_catalog(
+        &self,
+        name: String,
+        catalog: Arc<dyn datafusion::catalog::CatalogProvider>,
+    ) -> Option<Arc<dyn datafusion::catalog::CatalogProvider>> {
+        self.inner.register_catalog(name, catalog)
+    }
+
+    fn catalog_names(&self) -> Vec<String> {
+        self.inner.catalog_names()
+    }
+
+    fn catalog(&self, name: &str) -> Option<Arc<dyn datafusion::catalog::CatalogProvider>> {
+        let inner = self.inner.catalog(name)?;
+        Some(Arc::new(ReadableCatalog {
+            inner,
+            authorizer: self.authorizer.clone(),
+            principal: self.principal.clone(),
+        }))
+    }
+}
+
+struct ReadableCatalog {
+    inner: Arc<dyn datafusion::catalog::CatalogProvider>,
+    authorizer: SharedAuthorizer,
+    principal: String,
+}
+
+impl fmt::Debug for ReadableCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadableCatalog")
+            .field("principal", &self.principal)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReadableCatalog {
+    fn readable_schema(
+        &self,
+        name: &str,
+        inner: Arc<dyn datafusion::catalog::SchemaProvider>,
+    ) -> Arc<dyn datafusion::catalog::SchemaProvider> {
+        Arc::new(ReadableSchema {
+            inner,
+            authorizer: self.authorizer.clone(),
+            principal: self.principal.clone(),
+            namespace: name.to_string(),
+        })
+    }
+}
+
+impl datafusion::catalog::CatalogProvider for ReadableCatalog {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn schema_names(&self) -> Vec<String> {
+        let mut names = self.inner.schema_names();
+        names.retain(|name| {
+            name != "pg_catalog"
+                && self.inner.schema(name).is_some_and(|schema| {
+                    !self.readable_schema(name, schema).table_names().is_empty()
+                })
+        });
+        names
+    }
+
+    fn schema(&self, name: &str) -> Option<Arc<dyn datafusion::catalog::SchemaProvider>> {
+        if name == "pg_catalog" {
+            return None;
+        }
+        let inner = self.inner.schema(name)?;
+        Some(self.readable_schema(name, inner))
+    }
+
+    fn register_schema(
+        &self,
+        name: &str,
+        schema: Arc<dyn datafusion::catalog::SchemaProvider>,
+    ) -> datafusion::error::Result<Option<Arc<dyn datafusion::catalog::SchemaProvider>>> {
+        self.inner.register_schema(name, schema)
+    }
+
+    fn deregister_schema(
+        &self,
+        name: &str,
+        cascade: bool,
+    ) -> datafusion::error::Result<Option<Arc<dyn datafusion::catalog::SchemaProvider>>> {
+        self.inner.deregister_schema(name, cascade)
+    }
+}
+
+struct ReadableSchema {
+    inner: Arc<dyn datafusion::catalog::SchemaProvider>,
+    authorizer: SharedAuthorizer,
+    principal: String,
+    namespace: String,
+}
+
+impl fmt::Debug for ReadableSchema {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadableSchema")
+            .field("namespace", &self.namespace)
+            .field("principal", &self.principal)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl datafusion::catalog::SchemaProvider for ReadableSchema {
+    fn owner_name(&self) -> Option<&str> {
+        self.inner.owner_name()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn table_names(&self) -> Vec<String> {
+        let mut names = self.inner.table_names();
+        names.retain(|table| {
+            may_read(
+                self.authorizer.as_ref(),
+                &self.principal,
+                &self.namespace,
+                table,
+            )
+        });
+        names
+    }
+
+    async fn table(
+        &self,
+        name: &str,
+    ) -> datafusion::error::Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
+        self.inner.table(name).await
+    }
+
+    async fn table_type(
+        &self,
+        name: &str,
+    ) -> datafusion::error::Result<Option<datafusion::datasource::TableType>> {
+        self.inner.table_type(name).await
+    }
+
+    fn register_table(
+        &self,
+        name: String,
+        table: Arc<dyn datafusion::catalog::TableProvider>,
+    ) -> datafusion::error::Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
+        self.inner.register_table(name, table)
+    }
+
+    fn deregister_table(
+        &self,
+        name: &str,
+    ) -> datafusion::error::Result<Option<Arc<dyn datafusion::catalog::TableProvider>>> {
+        self.inner.deregister_table(name)
+    }
+
+    fn table_exist(&self, name: &str) -> bool {
+        self.inner.table_exist(name)
+    }
+}
+
 /// Build the SQLSTATE 42501 (insufficient_privilege) error for a denied
 /// statement, in the shape Postgres clients expect.
 /// Human-readable permission-denied message, shared by the pgwire error
@@ -1071,6 +1331,38 @@ mod tests {
             .with_default_catalog_and_schema("icegres", "demo");
         config.options_mut().sql_parser.dialect = datafusion::common::config::Dialect::PostgreSQL;
         config
+    }
+
+    /// `system_schema_reads` names the system schemas `required_checks`
+    /// exempts, once each, including reads nested in a write's source.
+    #[test]
+    fn system_schema_reads_names_the_exempt_reads() {
+        let stmt = parse1(
+            "SELECT 1 FROM information_schema.tables t \
+             JOIN information_schema.columns c ON true \
+             JOIN pg_catalog.pg_class p ON true JOIN x ON true",
+        );
+        let mut reads = system_schema_reads(&stmt, "demo").unwrap();
+        reads.sort();
+        assert_eq!(reads, vec!["information_schema", "pg_catalog"]);
+        assert_eq!(
+            required_checks(&stmt, "demo").unwrap(),
+            vec![(
+                Action::ReadData,
+                TableRef {
+                    namespace: "demo".into(),
+                    table: "x".into()
+                }
+            )]
+        );
+        let insert = parse1("INSERT INTO x SELECT 1 FROM information_schema.tables");
+        assert_eq!(
+            system_schema_reads(&insert, "demo").unwrap(),
+            vec!["information_schema"]
+        );
+        assert!(system_schema_reads(&parse1("SELECT a FROM x"), "demo")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
