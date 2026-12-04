@@ -210,7 +210,7 @@ mod quorum;
 #[path = "../segment.rs"]
 mod segment;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -667,7 +667,10 @@ struct Daemon {
 #[derive(Default)]
 struct Admission {
     recent: VecDeque<Instant>,
-    in_flight: usize,
+    /// Keys of the slots with an admitted spawn not yet finished. A key,
+    /// not a count: such a slot is already `Starting` in `slots`, and the
+    /// cap must count it once, not once per view.
+    in_flight: HashSet<String>,
 }
 
 /// A connection refused by a cap: answered with 53300 too_many_connections.
@@ -710,12 +713,12 @@ fn admission_verdict(
 
 /// An admitted spawn; releases its in-flight place when dropped (after the
 /// compute is Starting/Running, or failed).
-struct SpawnPermit<'a>(&'a Daemon);
+struct SpawnPermit<'a>(&'a Daemon, String);
 
 impl Drop for SpawnPermit<'_> {
     fn drop(&mut self) {
         let mut a = self.0.admission.lock().expect("admission lock poisoned");
-        a.in_flight = a.in_flight.saturating_sub(1);
+        a.in_flight.remove(&self.1);
     }
 }
 
@@ -739,6 +742,10 @@ impl Daemon {
             slots
                 .values()
                 .filter(|s| s.key != slot.key && !s.remote && (s.branch.is_some() || s.replica))
+                // A spawn in flight is counted below, through `in_flight`;
+                // its slot turns `Starting` mid-spawn and must not count
+                // twice (that let --max-computes N admit fewer than N).
+                .filter(|s| !a.in_flight.contains(&s.key))
                 .filter(|s| {
                     let st = s.state.lock().expect("slot state lock poisoned");
                     matches!(st.phase, Phase::Starting | Phase::Running | Phase::Backoff)
@@ -747,7 +754,7 @@ impl Daemon {
         };
         match admission_verdict(
             active,
-            a.in_flight,
+            a.in_flight.len(),
             a.recent.len(),
             self.args.max_computes,
             self.args.max_spawns_per_window,
@@ -770,8 +777,8 @@ impl Daemon {
             }
         }
         a.recent.push_back(now);
-        a.in_flight += 1;
-        Ok(SpawnPermit(self))
+        a.in_flight.insert(slot.key.clone());
+        Ok(SpawnPermit(self, slot.key.clone()))
     }
 
     /// Does this instance currently hold the lease (or run lease-less)?

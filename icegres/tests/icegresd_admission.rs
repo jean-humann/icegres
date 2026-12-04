@@ -369,3 +369,51 @@ async fn failed_authentications_back_off_and_the_right_password_still_gets_in() 
     );
     d.wait_spawned("spawned-dev").await;
 }
+
+#[tokio::test]
+async fn the_compute_cap_admits_exactly_its_number_of_computes() {
+    let dir = scratch("cap3");
+    let d = Icegresd::start(
+        &dir,
+        &["--max-computes", "3", "--wake-timeout-ms", "20000"],
+        None,
+    );
+    let port = d.port;
+    // Ten cold branches at once: three spawn, the others get 53300.
+    let clients: Vec<_> = (0..10)
+        .map(|i| {
+            tokio::spawn(async move {
+                tokio_postgres::Config::new()
+                    .host("127.0.0.1")
+                    .port(port)
+                    .user("alice")
+                    .dbname(format!("icegres@b{i}"))
+                    .connect(tokio_postgres::NoTls)
+                    .await
+                    .err()
+                    .and_then(|e| e.code().cloned())
+            })
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while d.spawned().len() < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "only {:?} spawned under --max-computes 3; log:\n{}",
+            d.spawned(),
+            d.log()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The refused ones answer at once; the admitted three are still waiting
+    // for their computes.
+    let mut refused = 0;
+    for c in clients {
+        if let Ok(Ok(Some(code))) = tokio::time::timeout(Duration::from_secs(2), c).await {
+            assert_eq!(code, SqlState::TOO_MANY_CONNECTIONS);
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 7, "log:\n{}", d.log());
+    assert_eq!(d.spawned().len(), 3, "{:?}", d.spawned());
+}
