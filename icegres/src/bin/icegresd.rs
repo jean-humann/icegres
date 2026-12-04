@@ -35,6 +35,8 @@
 //!   in icegresd's environment, the client runs SCRAM-SHA-256 against
 //!   icegresd itself before anything is spawned or woken: a wrong password
 //!   or an unknown user gets 28P01 and costs one exchange, never a fork.
+//!   Failures back off per client IP like `icegres serve` (250 ms more per
+//!   recent failure, at most 5 s, decaying after a minute).
 //!   icegresd then authenticates to the compute with the same user's
 //!   credentials (the computes read the same file). Without the variable,
 //!   icegresd does not authenticate and whatever the compute demands runs
@@ -188,6 +190,10 @@
 // icegresd keeps linking a few MB, not 120.
 // Client authentication at the proxy (src/proxy_auth.rs) reads the same
 // auth file format as `icegres serve` (src/authfile.rs).
+// Failed client authentications back off with the same per-IP policy as
+// `icegres serve` (src/auth_throttle.rs).
+#[path = "../auth_throttle.rs"]
+mod auth_throttle;
 #[path = "../authfile.rs"]
 mod authfile;
 #[path = "../k8s.rs"]
@@ -204,6 +210,7 @@ mod quorum;
 mod segment;
 
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -648,6 +655,9 @@ struct Daemon {
     /// Users loaded from ICEGRES_AUTH_FILE: when set, a client completes
     /// SCRAM against icegresd before anything is spawned or woken for it.
     auth: Option<proxy_auth::ProxyAuth>,
+    /// Backoff for client IPs whose authentication failed: the same policy
+    /// `icegres serve` applies to its pgwire and Flight listeners.
+    auth_throttle: auth_throttle::AuthThrottle,
     /// Spawns admitted inside --spawn-window-secs and spawns in flight, for
     /// --max-computes / --max-spawns-per-window.
     admission: Mutex<Admission>,
@@ -1150,6 +1160,7 @@ async fn run_serve(mut args: ServeArgs) -> Result<()> {
         k8s: k8s_scaler,
         leader_since: Mutex::new(Instant::now()),
         auth,
+        auth_throttle: auth_throttle::AuthThrottle::default(),
         admission: Mutex::new(Admission::default()),
     });
     daemon.write_status();
@@ -1229,7 +1240,7 @@ async fn run_serve(mut args: ServeArgs) -> Result<()> {
                     let daemon = daemon.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Err(e) = handle_client(daemon, client).await {
+                        if let Err(e) = handle_client(daemon, client, peer.ip()).await {
                             warn!(%peer, "connection failed: {e:#}");
                         }
                     });
@@ -1271,7 +1282,7 @@ async fn run_serve(mut args: ServeArgs) -> Result<()> {
 /// WARM pooled backend connection (identity match: replay the cached
 /// greeting, no compute-side handshake) or fall through to a DIRECT compute
 /// connection with the original startup bytes forwarded verbatim; splice.
-async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream) -> Result<()> {
+async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream, peer: IpAddr) -> Result<()> {
     let _ = client.set_nodelay(true);
     let startup =
         match tokio::time::timeout(Duration::from_secs(10), read_startup(&mut client)).await {
@@ -1328,7 +1339,7 @@ async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream) -> Result<()>
             let user = startup.user.clone().unwrap_or_default();
             match tokio::time::timeout(
                 Duration::from_secs(30),
-                auth.authenticate_client(&mut client, &user),
+                authenticate_throttled(auth, &daemon.auth_throttle, peer, &mut client, &user),
             )
             .await
             {
@@ -2692,6 +2703,30 @@ fn ephemeral_port() -> Result<u16> {
     let l = std::net::TcpListener::bind("127.0.0.1:0")
         .context("could not allocate an ephemeral port")?;
     Ok(l.local_addr()?.port())
+}
+
+/// Run the client's SCRAM exchange behind the per-IP failure backoff: a
+/// peer that recently failed waits first, and a wrong password or unknown
+/// user from it counts one more failure. Successes reset nothing (failures
+/// decay), exactly like `icegres serve`'s throttle.
+async fn authenticate_throttled<S>(
+    auth: &proxy_auth::ProxyAuth,
+    throttle: &auth_throttle::AuthThrottle,
+    peer: IpAddr,
+    client: &mut S,
+    user: &str,
+) -> Result<(), proxy_auth::Rejection>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    if let Some(delay) = throttle.penalty(peer) {
+        tokio::time::sleep(delay).await;
+    }
+    let verdict = auth.authenticate_client(client, user).await;
+    if verdict == Err(proxy_auth::Rejection::Password) {
+        throttle.record_failure(peer);
+    }
+    verdict
 }
 
 /// Over-cap clients answered with 53300 at once; beyond that the socket is

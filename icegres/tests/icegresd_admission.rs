@@ -330,3 +330,42 @@ async fn the_connection_cap_answers_too_many_connections() {
     assert_eq!(code(&e), Some(&SqlState::TOO_MANY_CONNECTIONS), "{e}");
     assert!(d.spawned().is_empty());
 }
+
+#[tokio::test]
+async fn failed_authentications_back_off_and_the_right_password_still_gets_in() {
+    let dir = scratch("throttle");
+    let auth = dir.join("auth.conf");
+    std::fs::write(&auth, "alice:s3cret\n").expect("write the auth file");
+    let d = Icegresd::start(&dir, &["--wake-timeout-ms", "300"], Some(&auth));
+
+    // Each failure from this IP adds 250 ms before its next exchange.
+    let mut last = Duration::ZERO;
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let e = d.refused("alice", "wrong", "icegres").await;
+        assert_eq!(code(&e), Some(&SqlState::INVALID_PASSWORD), "{e}");
+        last = t0.elapsed();
+    }
+    // The fifth attempt waited for four failures: 1 s.
+    assert!(
+        last >= Duration::from_millis(950),
+        "the fifth failed attempt was not slowed ({last:?}); log:\n{}",
+        d.log()
+    );
+    assert!(
+        d.log().contains("throttling this peer"),
+        "log:\n{}",
+        d.log()
+    );
+
+    // After the backoff (5 failures: 1.25 s) the right password passes
+    // icegresd and wakes the compute, which never gets ready here: 57P03.
+    let t0 = Instant::now();
+    let e = d.refused("alice", "s3cret", "icegres@dev").await;
+    assert_eq!(code(&e), Some(&SqlState::CANNOT_CONNECT_NOW), "{e}");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(1200),
+        "the backoff was skipped"
+    );
+    d.wait_spawned("spawned-dev").await;
+}

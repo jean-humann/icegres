@@ -269,7 +269,10 @@ are `ICEGRESD_*` (note the `D`). See [`p3-ha-scope.md`](p3-ha-scope.md) and
 **Admission.** When `ICEGRES_AUTH_FILE` is set in icegresd's own environment,
 clients authenticate (SCRAM-SHA-256) against icegresd **before** any compute
 is spawned or woken; a failed password or an unknown user gets 28P01 and
-wakes nothing. icegresd then authenticates to the compute as that user, so the
+wakes nothing. Failures back off per client IP, as on `icegres serve`: each
+recent failure adds 250 ms before that IP's next exchange (at most 5 s), and
+failures decay after 60 s. icegresd then authenticates to the compute as that
+user, so the
 computes must use the same auth file (in process mode they inherit it; in
 Kubernetes mode give the icegresd pod and the compute pods the same file).
 Without it, icegresd forwards the session and authentication, if any, runs
