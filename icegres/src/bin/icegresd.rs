@@ -1355,12 +1355,13 @@ async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream, peer: IpAddr)
                         &format!("password authentication failed for user \"{user}\""),
                     )
                     .await;
-                    info!(%user, "client failed authentication; nothing woken");
+                    // `?`: the name is the client's, so it is logged escaped.
+                    info!(user = ?user, "client failed authentication; nothing woken");
                     return Ok(());
                 }
                 Ok(Err(proxy_auth::Rejection::Protocol(m))) => {
                     send_pg_error(&mut client, "08P01", &format!("icegresd: {m}")).await;
-                    bail!("authentication protocol error: {m}");
+                    bail!("authentication protocol error: {m:?}");
                 }
                 Err(_) => bail!("timed out waiting for the client's SCRAM exchange"),
             }
