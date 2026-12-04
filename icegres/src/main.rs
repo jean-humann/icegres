@@ -13,6 +13,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// `AS OF` time-travel SQL sugar — raw-statement rewrite to the
 /// `table@snapshot` path (roadmap-v2 P5; see the module's dialect note).
 mod asof;
+/// The `user:password` auth file parser; its only user in this binary is
+/// pgauth, so it is gated the same way (icegresd includes it by path).
+#[cfg(feature = "managed")]
+mod authfile;
 mod authz;
 mod branch;
 mod buffer;

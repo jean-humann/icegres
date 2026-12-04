@@ -242,6 +242,10 @@ are `ICEGRESD_*` (note the `D`). See [`p3-ha-scope.md`](p3-ha-scope.md) and
 |---|---|---|
 | `ICEGRESD_HOST` · `--host` | `0.0.0.0` | Public listener bind address. |
 | `ICEGRESD_PORT` · `--port` | `5432` | Public port clients connect to. |
+| `ICEGRESD_MAX_CONNECTIONS` · `--max-connections` | `512` (`0` = unlimited) | Concurrent client connections. A client beyond the cap gets SQLSTATE 53300 `too_many_connections` after its startup packet, and the connection is closed. |
+| `ICEGRESD_MAX_COMPUTES` · `--max-computes` | `32` (`0` = unlimited) | Branch and read-replica computes running or starting at once. A connection that would spawn one more gets 53300; the main compute is never refused. Keep it at or above `--read-replicas-max` plus the branches you expect to be awake. |
+| `ICEGRESD_MAX_SPAWNS_PER_WINDOW` · `--max-spawns-per-window` | `30` (`0` = unlimited) | Branch and read-replica compute spawns admitted per `--spawn-window-secs` (sliding window). Spawns beyond it get 53300. Supervised restarts of a crashed compute are not counted. |
+| `ICEGRESD_SPAWN_WINDOW_SECS` · `--spawn-window-secs` | `60` | Length of the spawn-rate window. Must be > 0 when the spawn cap is on. |
 | `ICEGRESD_ICEGRES_BIN` · `--icegres-bin` | sibling `icegres`, else PATH | Path to the `icegres` binary to spawn. |
 | `ICEGRESD_COMPUTE_HOST` · `--compute-host` | `127.0.0.1` | Host computes bind/are dialed on (plain TCP; keep local). |
 | `ICEGRESD_MAIN_PORT` · `--main-port` | `5439` | Fixed port of the main compute. |
@@ -261,6 +265,18 @@ are `ICEGRESD_*` (note the `D`). See [`p3-ha-scope.md`](p3-ha-scope.md) and
 | `ICEGRESD_REPLICA_FRESHNESS_MS` · `--replica-freshness-ms` | none | `--freshness-ms` passed to every read replica. |
 | `ICEGRESD_K8S_COMPUTE` · `--k8s-compute` | off | Kubernetes mode: the main compute is a remote pod (never forked/supervised). |
 | `ICEGRESD_K8S_SCALE` · `--k8s-scale` | none | apps/v1 scale target (`deployments/<name>` or `statefulsets/<name>`) for wake-on-connect + idle scale-to-zero (implies `--k8s-compute`). |
+
+**Admission.** When `ICEGRES_AUTH_FILE` is set in icegresd's own environment,
+clients authenticate (SCRAM-SHA-256) against icegresd **before** any compute
+is spawned or woken; a failed password or an unknown user gets 28P01 and
+wakes nothing. icegresd then authenticates to the compute as that user, so the
+computes must use the same auth file (in process mode they inherit it; in
+Kubernetes mode give the icegresd pod and the compute pods the same file).
+Without it, icegresd forwards the session and authentication, if any, runs
+between the client and the compute, after the wake. The database name must
+match `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}` and a branch `[A-Za-z0-9][A-Za-z0-9_-]{0,62}`
+(`<db>`, `<db>@<branch>` or `<db>:ro`); anything else gets 3D000 before a
+compute is touched.
 
 ## Quorum acceptor daemon — `icekeeperd serve`
 

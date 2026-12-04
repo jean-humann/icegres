@@ -136,6 +136,11 @@ socket2 = "=0.6.4"
 # pinned pgwire matrix. Default features only ("runtime" = tokio connect);
 # no with-* type extensions — the tail schema is TEXT/BIGINT/BYTEA only.
 tokio-postgres = "=0.7.18"
+# icegresd authenticates to a compute on a verified client's behalf
+# (src/proxy_auth.rs) with this crate's SCRAM-SHA-256 client. It is ALREADY in
+# the graph at exactly this version (tokio-postgres above, pgwire's
+# postgres-types), so the pin adds no new code.
+postgres-protocol = "=0.6.12"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

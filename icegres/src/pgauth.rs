@@ -42,6 +42,8 @@ use datafusion_postgres::pgwire::api::auth::sasl::scram::gen_salted_password;
 use datafusion_postgres::pgwire::api::auth::{AuthSource, LoginInfo, Password};
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
+use crate::authfile::parse_auth_file;
+
 /// SCRAM iteration count. 4096 is the RFC 7677 minimum and what pgwire's
 /// server-first message advertises by default; the stored hash below MUST be
 /// computed with the same number.
@@ -130,31 +132,6 @@ impl crate::ops::BasicAuthVerifier for FileAuthSource {
     fn verify_password(&self, user: &str, password: &str) -> bool {
         FileAuthSource::verify_password(self, user, password)
     }
-}
-
-/// Parse `user:password` lines; `#` comments and blank lines are skipped.
-fn parse_auth_file(content: &str) -> Result<Vec<(String, String)>> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for (idx, raw) in content.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((user, password)) = line.split_once(':') else {
-            bail!("line {}: expected 'user:password'", idx + 1);
-        };
-        if user.is_empty() {
-            bail!("line {}: empty username", idx + 1);
-        }
-        if password.is_empty() {
-            bail!("line {}: empty password for user '{user}'", idx + 1);
-        }
-        if out.iter().any(|(u, _)| u == user) {
-            bail!("line {}: duplicate user '{user}'", idx + 1);
-        }
-        out.push((user.to_string(), password.to_string()));
-    }
-    Ok(out)
 }
 
 fn random_salt() -> Result<[u8; SALT_LEN]> {

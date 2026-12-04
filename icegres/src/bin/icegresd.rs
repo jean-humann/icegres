@@ -24,10 +24,26 @@
 //!   compute, `icegres@<branch>` (any `<db>@<branch>`) routes to a
 //!   per-branch compute spawned on demand on an ephemeral localhost port
 //!   with `icegres serve --branch <branch>`. The ORIGINAL startup bytes are
-//!   forwarded to the compute, so the session proceeds untouched (auth, if
-//!   the compute is configured for it, runs end-to-end between client and
-//!   compute). Idle branch computes exit like the main one and are reaped;
-//!   the next `<db>@<branch>` connection re-wakes them.
+//!   forwarded to the compute, so the session proceeds untouched. Idle
+//!   branch computes exit like the main one and are reaped; the next
+//!   `<db>@<branch>` connection re-wakes them. Database and branch names
+//!   are checked against a strict pattern (`[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`
+//!   and `[A-Za-z0-9][A-Za-z0-9_-]{0,62}`) before any slot exists: a
+//!   malformed name gets 3D000 and never reaches a compute's command line.
+//!
+//! * **Admission (authentication and caps).** With `ICEGRES_AUTH_FILE` set
+//!   in icegresd's environment, the client runs SCRAM-SHA-256 against
+//!   icegresd itself before anything is spawned or woken: a wrong password
+//!   or an unknown user gets 28P01 and costs one exchange, never a fork.
+//!   icegresd then authenticates to the compute with the same user's
+//!   credentials (the computes read the same file). Without the variable,
+//!   icegresd does not authenticate and whatever the compute demands runs
+//!   end-to-end. `--max-connections` caps concurrent client connections,
+//!   `--max-computes` caps the branch and read-replica computes running or
+//!   starting at once, and `--max-spawns-per-window` /
+//!   `--spawn-window-secs` cap how many of them are spawned per window
+//!   (supervised restarts are not counted; the main compute is never
+//!   refused). Beyond any cap the client gets 53300 too_many_connections.
 //!
 //! * **Session pooling (warm backend connections).** icegresd keeps up to
 //!   `--pool-size` (default 8) WARM, pre-handshaked pgwire connections per
@@ -170,10 +186,16 @@
 // the leader lease (src/lease.rs). src/quorum/mod.rs documents that
 // nothing in the tree touches the arrow/iceberg/datafusion stack, so
 // icegresd keeps linking a few MB, not 120.
+// Client authentication at the proxy (src/proxy_auth.rs) reads the same
+// auth file format as `icegres serve` (src/authfile.rs).
+#[path = "../authfile.rs"]
+mod authfile;
 #[path = "../k8s.rs"]
 mod k8s;
 #[path = "../lease.rs"]
 mod lease;
+#[path = "../proxy_auth.rs"]
+mod proxy_auth;
 #[allow(dead_code)]
 #[path = "../quorum/mod.rs"]
 mod quorum;
@@ -253,6 +275,27 @@ struct ServeArgs {
     /// Public port clients connect to.
     #[arg(long, env = "ICEGRESD_PORT", default_value_t = 5432)]
     port: u16,
+
+    /// Maximum concurrent client connections; one more is answered with
+    /// SQLSTATE 53300 (too_many_connections) and closed. 0 disables the cap.
+    #[arg(long, env = "ICEGRESD_MAX_CONNECTIONS", default_value_t = 512)]
+    max_connections: usize,
+
+    /// Branch and read-replica computes that may be starting or running at
+    /// once; a connection that would wake one more gets SQLSTATE 53300. The
+    /// main compute is never refused and does not count. 0 disables the cap.
+    #[arg(long, env = "ICEGRESD_MAX_COMPUTES", default_value_t = 32)]
+    max_computes: usize,
+
+    /// Branch and read-replica compute spawns admitted per
+    /// --spawn-window-secs; beyond it a connection gets SQLSTATE 53300.
+    /// Supervised crash restarts do not count. 0 disables the cap.
+    #[arg(long, env = "ICEGRESD_MAX_SPAWNS_PER_WINDOW", default_value_t = 30)]
+    max_spawns_per_window: usize,
+
+    /// The sliding window --max-spawns-per-window counts over, in seconds.
+    #[arg(long, env = "ICEGRESD_SPAWN_WINDOW_SECS", default_value_t = 60)]
+    spawn_window_secs: u64,
 
     /// Path to the `icegres` binary (default: next to this executable,
     /// falling back to `icegres` on PATH).
@@ -602,9 +645,124 @@ struct Daemon {
     /// grace window gives them time to drain before the shared writer
     /// can be parked under them (see `k8s_park_decision`).
     leader_since: Mutex<Instant>,
+    /// Users loaded from ICEGRES_AUTH_FILE: when set, a client completes
+    /// SCRAM against icegresd before anything is spawned or woken for it.
+    auth: Option<proxy_auth::ProxyAuth>,
+    /// Spawns admitted inside --spawn-window-secs and spawns in flight, for
+    /// --max-computes / --max-spawns-per-window.
+    admission: Mutex<Admission>,
+}
+
+#[derive(Default)]
+struct Admission {
+    recent: VecDeque<Instant>,
+    in_flight: usize,
+}
+
+/// A connection refused by a cap: answered with 53300 too_many_connections.
+#[derive(Debug)]
+struct Overload(String);
+
+impl std::fmt::Display for Overload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Overload {}
+
+/// Which cap, if any, refuses one more compute spawn. Pure for unit tests:
+/// `active` counts other capped computes starting or running, `in_flight`
+/// spawns admitted but not finished, `recent` spawns inside the window.
+#[derive(Debug, PartialEq)]
+enum AdmissionVerdict {
+    Admit,
+    TooManyComputes,
+    TooManySpawns,
+}
+
+fn admission_verdict(
+    active: usize,
+    in_flight: usize,
+    recent: usize,
+    max_computes: usize,
+    max_spawns: usize,
+) -> AdmissionVerdict {
+    if max_computes > 0 && active + in_flight >= max_computes {
+        AdmissionVerdict::TooManyComputes
+    } else if max_spawns > 0 && recent >= max_spawns {
+        AdmissionVerdict::TooManySpawns
+    } else {
+        AdmissionVerdict::Admit
+    }
+}
+
+/// An admitted spawn; releases its in-flight place when dropped (after the
+/// compute is Starting/Running, or failed).
+struct SpawnPermit<'a>(&'a Daemon);
+
+impl Drop for SpawnPermit<'_> {
+    fn drop(&mut self) {
+        let mut a = self.0.admission.lock().expect("admission lock poisoned");
+        a.in_flight = a.in_flight.saturating_sub(1);
+    }
 }
 
 impl Daemon {
+    /// Admit one more branch/replica compute spawn for `slot`, or refuse it
+    /// with [`Overload`]. Checked and reserved under one lock, so two cold
+    /// endpoints racing cannot both take the last place.
+    fn admit_spawn(&self, slot: &ComputeSlot) -> Result<SpawnPermit<'_>> {
+        let mut a = self.admission.lock().expect("admission lock poisoned");
+        let now = Instant::now();
+        let window = Duration::from_secs(self.args.spawn_window_secs);
+        while a
+            .recent
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= window)
+        {
+            a.recent.pop_front();
+        }
+        let active = {
+            let slots = self.slots.lock().expect("slots lock poisoned");
+            slots
+                .values()
+                .filter(|s| s.key != slot.key && !s.remote && (s.branch.is_some() || s.replica))
+                .filter(|s| {
+                    let st = s.state.lock().expect("slot state lock poisoned");
+                    matches!(st.phase, Phase::Starting | Phase::Running | Phase::Backoff)
+                })
+                .count()
+        };
+        match admission_verdict(
+            active,
+            a.in_flight,
+            a.recent.len(),
+            self.args.max_computes,
+            self.args.max_spawns_per_window,
+        ) {
+            AdmissionVerdict::Admit => {}
+            AdmissionVerdict::TooManyComputes => {
+                return Err(Overload(format!(
+                    "too many computes running ({}, --max-computes); retry later or \
+                     use an endpoint that is already awake",
+                    self.args.max_computes
+                ))
+                .into())
+            }
+            AdmissionVerdict::TooManySpawns => {
+                return Err(Overload(format!(
+                    "too many compute spawns ({} in {} s, --max-spawns-per-window); retry later",
+                    self.args.max_spawns_per_window, self.args.spawn_window_secs
+                ))
+                .into())
+            }
+        }
+        a.recent.push_back(now);
+        a.in_flight += 1;
+        Ok(SpawnPermit(self))
+    }
+
     /// Does this instance currently hold the lease (or run lease-less)?
     fn is_leader(&self) -> bool {
         *self.leader.borrow()
@@ -804,6 +962,28 @@ async fn run_serve(mut args: ServeArgs) -> Result<()> {
         );
     }
 
+    if args.max_spawns_per_window > 0 && args.spawn_window_secs == 0 {
+        bail!("--spawn-window-secs must be at least 1 when --max-spawns-per-window is set");
+    }
+    // Clients authenticate here, before anything is spawned or woken for
+    // them: the computes would check the same file, but only once forked.
+    let auth = match std::env::var_os("ICEGRES_AUTH_FILE") {
+        Some(file) => {
+            let auth = proxy_auth::ProxyAuth::load(std::path::Path::new(&file))?;
+            info!(
+                users = auth.user_count(),
+                "clients authenticate (SCRAM-SHA-256) at icegresd before any compute wakes"
+            );
+            Some(auth)
+        }
+        None => {
+            warn!(
+                "ICEGRES_AUTH_FILE is not set: any client that reaches icegresd can wake computes"
+            );
+            None
+        }
+    };
+
     let addr = format!("{}:{}", args.host, args.port);
     let listener = TcpListener::bind(&addr)
         .await
@@ -969,6 +1149,8 @@ async fn run_serve(mut args: ServeArgs) -> Result<()> {
         k8s_mode,
         k8s: k8s_scaler,
         leader_since: Mutex::new(Instant::now()),
+        auth,
+        admission: Mutex::new(Admission::default()),
     });
     daemon.write_status();
 
@@ -1009,12 +1191,44 @@ async fn run_serve(mut args: ServeArgs) -> Result<()> {
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("failed to install SIGTERM handler")?;
+    // Connection cap (after the codex/harden-runtime-boundaries branch):
+    // one task and its buffers per client must stay bounded. Over the cap
+    // the client is told 53300 like PostgreSQL does, after its startup
+    // packet; at most REJECTING_MAX such replies run at once, beyond which
+    // the socket is just closed.
+    let conn_limiter = (daemon.args.max_connections > 0)
+        .then(|| Arc::new(tokio::sync::Semaphore::new(daemon.args.max_connections)));
+    let rejecting = Arc::new(tokio::sync::Semaphore::new(REJECTING_MAX));
+    match &conn_limiter {
+        Some(_) => info!(
+            max_connections = daemon.args.max_connections,
+            max_computes = daemon.args.max_computes,
+            max_spawns_per_window = daemon.args.max_spawns_per_window,
+            spawn_window_secs = daemon.args.spawn_window_secs,
+            "connection and compute caps enabled"
+        ),
+        None => warn!("client connection cap DISABLED (--max-connections=0)"),
+    }
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((client, peer)) => {
+                    let permit = match &conn_limiter {
+                        Some(limiter) => match limiter.clone().try_acquire_owned() {
+                            Ok(p) => Some(p),
+                            Err(_) => {
+                                warn!(%peer, "refusing a client: --max-connections reached");
+                                if let Ok(slot) = rejecting.clone().try_acquire_owned() {
+                                    tokio::spawn(reject_overloaded(client, slot));
+                                }
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
                     let daemon = daemon.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Err(e) = handle_client(daemon, client).await {
                             warn!(%peer, "connection failed: {e:#}");
                         }
@@ -1106,6 +1320,39 @@ async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream) -> Result<()>
             return Err(e);
         }
     }
+    // Authenticate before a slot exists or a compute is spawned or woken:
+    // a client without valid credentials must cost one SCRAM exchange,
+    // never a fork.
+    let upstream_password = match &daemon.auth {
+        Some(auth) => {
+            let user = startup.user.clone().unwrap_or_default();
+            match tokio::time::timeout(
+                Duration::from_secs(30),
+                auth.authenticate_client(&mut client, &user),
+            )
+            .await
+            {
+                Ok(Ok(())) => auth.password(&user).map(str::to_owned),
+                Ok(Err(proxy_auth::Rejection::Password)) => {
+                    send_pg_error(
+                        &mut client,
+                        "28P01",
+                        &format!("password authentication failed for user \"{user}\""),
+                    )
+                    .await;
+                    info!(%user, "client failed authentication; nothing woken");
+                    return Ok(());
+                }
+                Ok(Err(proxy_auth::Rejection::Protocol(m))) => {
+                    send_pg_error(&mut client, "08P01", &format!("icegresd: {m}")).await;
+                    bail!("authentication protocol error: {m}");
+                }
+                Err(_) => bail!("timed out waiting for the client's SCRAM exchange"),
+            }
+        }
+        None => None,
+    };
+
     let slot = match &route {
         Route::Main => daemon.slot(None),
         Route::Branch(b) => daemon.slot(Some(b)),
@@ -1115,6 +1362,11 @@ async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream) -> Result<()>
     let t0 = Instant::now();
     let (port, woke) = match ensure_running(&daemon, &slot).await {
         Ok(v) => v,
+        Err(e) if e.downcast_ref::<Overload>().is_some() => {
+            send_pg_error(&mut client, "53300", &format!("icegresd: {e}")).await;
+            warn!(key = %slot.key, "refused a client: {e}");
+            return Ok(());
+        }
         Err(e) => {
             send_pg_error(
                 &mut client,
@@ -1180,6 +1432,27 @@ async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream) -> Result<()>
                 .write_all(&startup.raw)
                 .await
                 .context("failed to forward the startup message to the compute")?;
+            // The client already proved its password to icegresd; present
+            // the same credentials to the compute. Whatever the compute
+            // answers instead (an error, or AuthenticationOk from a compute
+            // without an auth file) goes to the client before the splice.
+            if let Some(password) = &upstream_password {
+                match proxy_auth::authenticate_upstream(&mut compute, password).await {
+                    Ok(reply) => client
+                        .write_all(&reply)
+                        .await
+                        .context("failed to forward the compute's reply")?,
+                    Err(e) => {
+                        send_pg_error(
+                            &mut client,
+                            "08006",
+                            &format!("icegresd: could not authenticate to the compute: {e:#}"),
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                }
+            }
             slot.pool.direct.fetch_add(1, Ordering::SeqCst);
             (compute, false)
         }
@@ -1309,20 +1582,54 @@ fn route_database(database: Option<&str>, read_pool: bool) -> Result<Route> {
                      connect to <db>@<branch> directly"
                 );
             }
+            check_db_name(base, db)?;
             return Ok(Route::Read);
         }
     }
-    let Some((_, branch)) = db.split_once('@') else {
+    let Some((base, branch)) = db.split_once('@') else {
+        // Without the read pool a ":ro" suffix means nothing and routes to
+        // main, as it always did.
+        check_db_name(db.strip_suffix(":ro").unwrap_or(db), db)?;
         return Ok(Route::Main);
     };
-    if branch.is_empty()
-        || !branch
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        bail!("invalid branch endpoint {db:?} (expected <db>@<branch>, branch = [A-Za-z0-9_-]+)");
+    check_db_name(base, db)?;
+    if !valid_name(branch, |c| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+    }) {
+        bail!(
+            "invalid branch endpoint {db:?} (expected <db>@<branch>, branch = \
+             [A-Za-z0-9][A-Za-z0-9_-]{{0,62}})"
+        );
     }
     Ok(Route::Branch(branch.to_string()))
+}
+
+/// Longest database or branch name icegresd routes (PostgreSQL's
+/// NAMEDATALEN - 1). A branch name becomes a compute's `--branch` argument
+/// and a slot key, so it is checked before any slot exists.
+const MAX_NAME_LEN: usize = 63;
+
+/// 1..=63 ASCII characters allowed by `rest`, the first one alphanumeric
+/// (never `-`, which a compute's argument parser would read as a flag).
+fn valid_name(name: &str, rest: impl Fn(char) -> bool) -> bool {
+    name.len() <= MAX_NAME_LEN
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name.chars().all(rest)
+}
+
+fn check_db_name(base: &str, requested: &str) -> Result<()> {
+    if !valid_name(base, |c| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+    }) {
+        bail!(
+            "invalid database name {requested:?} (expected [A-Za-z0-9][A-Za-z0-9_.-]{{0,62}}, \
+             optionally @<branch> or :ro)"
+        );
+    }
+    Ok(())
 }
 
 /// The autoscale-lite routing decision, pure for unit tests: each read
@@ -1395,10 +1702,19 @@ async fn ensure_running(daemon: &Arc<Daemon>, slot: &Arc<ComputeSlot>) -> Result
         return Ok((port, false));
     }
 
-    let port = if slot.branch.is_none() && !slot.replica {
-        daemon.args.main_port
+    // Branch and replica computes are capped (count and spawn rate); the
+    // main compute is never refused. The permit lives until the spawn has
+    // finished, so a compute still starting counts.
+    let capped = slot.branch.is_some() || slot.replica;
+    let _permit = if capped {
+        Some(daemon.admit_spawn(slot)?)
     } else {
+        None
+    };
+    let port = if capped {
         ephemeral_port()?
+    } else {
+        daemon.args.main_port
     };
     info!(key = %slot.key, port, "waking compute (spawning `icegres serve`)");
     let (child, generation) = spawn_compute(daemon, slot, port).await?;
@@ -2378,6 +2694,18 @@ fn ephemeral_port() -> Result<u16> {
     Ok(l.local_addr()?.port())
 }
 
+/// Over-cap clients answered with 53300 at once; beyond that the socket is
+/// closed without a reply, so a connection flood cannot grow tasks either.
+const REJECTING_MAX: usize = 64;
+
+/// Answer a client refused by --max-connections like PostgreSQL does: read
+/// its startup packet (answering SSLRequest with `N`) so libpq shows the
+/// message, then 53300.
+async fn reject_overloaded(mut client: TcpStream, _slot: tokio::sync::OwnedSemaphorePermit) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), read_startup(&mut client)).await;
+    send_pg_error(&mut client, "53300", "sorry, too many clients already").await;
+}
+
 /// Best-effort pgwire ErrorResponse so psql shows a real message instead of
 /// a bare connection reset.
 async fn send_pg_error(client: &mut TcpStream, sqlstate: &str, message: &str) {
@@ -2404,6 +2732,110 @@ async fn send_pg_error(client: &mut TcpStream, sqlstate: &str, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -------- caps: connections, computes, spawn rate --------
+
+    #[test]
+    fn caps_have_finite_defaults_and_explicit_opt_outs() {
+        let cli = Cli::try_parse_from(["icegresd", "serve"]).unwrap();
+        let DCommand::Serve(args) = cli.command else {
+            panic!("serve command did not parse");
+        };
+        assert_eq!(args.max_connections, 512);
+        assert_eq!(args.max_computes, 32);
+        assert_eq!(args.max_spawns_per_window, 30);
+        assert_eq!(args.spawn_window_secs, 60);
+
+        let cli = Cli::try_parse_from([
+            "icegresd",
+            "serve",
+            "--max-connections",
+            "0",
+            "--max-computes",
+            "0",
+            "--max-spawns-per-window",
+            "0",
+        ])
+        .unwrap();
+        let DCommand::Serve(args) = cli.command else {
+            panic!("serve command did not parse");
+        };
+        assert_eq!(
+            (
+                args.max_connections,
+                args.max_computes,
+                args.max_spawns_per_window
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn admission_refuses_at_each_cap_and_zero_disables_it() {
+        use AdmissionVerdict::*;
+        // (active, in_flight, recent, max_computes, max_spawns)
+        assert_eq!(admission_verdict(0, 0, 0, 2, 3), Admit);
+        assert_eq!(admission_verdict(1, 0, 2, 2, 3), Admit);
+        // A spawn still in flight holds its place.
+        assert_eq!(admission_verdict(1, 1, 0, 2, 3), TooManyComputes);
+        assert_eq!(admission_verdict(2, 0, 0, 2, 3), TooManyComputes);
+        assert_eq!(admission_verdict(0, 0, 3, 2, 3), TooManySpawns);
+        // The compute cap is checked first.
+        assert_eq!(admission_verdict(5, 0, 9, 2, 3), TooManyComputes);
+        assert_eq!(admission_verdict(1000, 1000, 0, 0, 3), Admit);
+        assert_eq!(admission_verdict(0, 0, 1000, 2, 0), Admit);
+    }
+
+    // -------- strict endpoint names --------
+
+    #[test]
+    fn database_and_branch_names_are_strict() {
+        for ok in ["icegres", "app_reader", "my-db.v2", "a", &"d".repeat(63)] {
+            assert_eq!(
+                route_database(Some(ok), false).unwrap(),
+                Route::Main,
+                "{ok}"
+            );
+        }
+        for ok in ["dev", "feature-x_1", "B2", &"b".repeat(63)] {
+            assert_eq!(
+                route_database(Some(&format!("icegres@{ok}")), false).unwrap(),
+                Route::Branch(ok.to_string()),
+                "{ok}"
+            );
+        }
+        let long = "x".repeat(64);
+        for bad in [
+            "",
+            "has space",
+            "-leading-dash",
+            ".hidden",
+            "semi;colon",
+            "quo\"te",
+            "../etc",
+            "nul\0byte",
+            "é",
+            long.as_str(),
+        ] {
+            assert!(route_database(Some(bad), false).is_err(), "db {bad:?}");
+            assert!(route_database(Some(bad), true).is_err(), "db {bad:?}");
+            assert!(
+                route_database(Some(&format!("{bad}:ro")), true).is_err(),
+                "read {bad:?}"
+            );
+            assert!(
+                route_database(Some(&format!("icegres@{bad}")), false).is_err(),
+                "branch {bad:?}"
+            );
+        }
+        for bad in ["dot.ted", "_lead", "a@b", "x:ro"] {
+            assert!(
+                route_database(Some(&format!("icegres@{bad}")), false).is_err(),
+                "branch {bad:?}"
+            );
+        }
+        assert!(route_database(Some(&format!("{long}@dev")), false).is_err());
+    }
 
     // -------- route_database: endpoint identity, never SQL parsing --------
 
