@@ -127,7 +127,7 @@ ignored without a reply, as PostgreSQL does.
 |---|---|
 | planning, reading, computing or writing data files (INSERT … SELECT, UPDATE, DELETE, the statements of an open transaction) | `57014`; nothing is committed. Data files already written stay unreferenced until `maintain remove-orphans`. |
 | waiting for the write-buffer flush lock | `57014`; the rows stay buffered for the next flush. |
-| sending a catalog commit (autocommit INSERT/UPDATE/DELETE, `COMMIT`, DDL) or flushing the write buffer | not interrupted: a commit, once started, runs to its end. Its result (success or error) is reported, unless a later statement of the same simple-query string fails or is interrupted: then the client gets only that error, and the earlier statement's command tag is not sent although its commit stands (datafusion-postgres hands over the replies of a string only once all of its statements have run, and any error part-way through drops them). |
+| sending a catalog commit (autocommit INSERT/UPDATE/DELETE, `COMMIT`, DDL) or flushing the write buffer | not interrupted: a commit, once started, runs to its end. Its result (success or error) is reported, unless a later statement of the same simple-query string fails or is interrupted: then the earlier statement's command tag may not be sent although its commit stands, and drivers report the whole string as failed. datafusion-postgres usually hands over the replies of a string only once all of its statements have run, and an error part-way through drops them; an interrupt that fires while rows stream comes after the earlier tags were sent. |
 
 The protection lasts as long as the commit itself, not the rest of the
 statement. A statement that flushed the write buffer first (a fence before
