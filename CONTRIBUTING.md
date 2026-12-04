@@ -41,6 +41,58 @@ See [`icegres/README.md`](icegres/README.md) for the full tour,
 [`docs/limitations.md`](docs/limitations.md) before filing behavior issues —
 many deliberate non-goals are documented there with their rationale.
 
+## CI
+
+GitHub Actions runs two workflows. Every action is pinned by commit SHA, and
+the jobs get a read-only token.
+
+**`.github/workflows/ci.yml`** runs on every pull request and on every push to
+`main`. A new push to a PR cancels that PR's previous run. Each job must pass
+before a merge:
+
+| Job | What it runs (in `icegres/` unless noted) |
+|---|---|
+| rustfmt | `cargo fmt --all -- --check` |
+| clippy | `cargo clippy --release --locked --all-targets -- -D warnings`, with default features and again with `--no-default-features` |
+| cargo test | `cargo test --release --locked` (the live tests skip themselves: no stack here) |
+| vendored crate tests | `cargo test --release --locked --manifest-path vendor/<crate>/Cargo.toml --lib` for each crate under `icegres/vendor/` |
+| cargo deny | `cargo deny --locked check` (`icegres/deny.toml`) |
+| helm lint + kubeconform | `ICEGRES_HELM_REQUIRE=1 bash tests/helm.sh` from the repo root; a tool bootstrap failure fails the job instead of skipping |
+| docker build | `docker build .` with no push, a `--version` smoke test of the three binaries, and an SPDX SBOM plus provenance uploaded as the `icegres-image-attestations` artifact |
+
+To run the same checks locally, use the commands in the table. Two of them need
+extra tools. `tests/helm.sh` needs Go 1.24 or later the first time, to build
+its pinned helm and kubeconform. For the SBOM you need a BuildKit builder that
+keeps attestations:
+
+```bash
+docker buildx create --use --name icegres-sbom
+docker buildx build --sbom=true --provenance=mode=max \
+  --output type=local,dest=out .   # out/sbom.spdx.json, out/provenance.json
+```
+
+**`.github/workflows/e2e.yml`** runs the live-stack suites against Postgres,
+RustFS and Lakekeeper, from the pinned containers in `infra/compose.yaml`. It
+runs nightly and on demand (Actions → E2E → Run workflow). It also runs on pull
+requests that change the stack plumbing. It never gates a merge. It runs:
+
+- `icegres/tests/e2e.sh`;
+- the stack-gated cargo tests (`ICEGRES_TEST_PG_URL`, `ICEGRES_LIVE_TESTS=1`);
+- `icegres/tests/tail_durability.sh`;
+- `icegres/tests/pinned_bound.sh`.
+
+To run them locally on Linux with Docker:
+
+```bash
+export ICEGRES_STACK=compose
+bash infra/scripts/up.sh              # or let e2e.sh start it
+bash icegres/tests/e2e.sh
+bash infra/scripts/down.sh            # stops the containers, drops the state
+```
+
+Without `ICEGRES_STACK=compose`, the scripts use the source-built stack
+described in `infra/README.md`.
+
 ## Security issues
 
 Never report suspected vulnerabilities in public issues — see
