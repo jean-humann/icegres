@@ -242,7 +242,7 @@ are `ICEGRESD_*` (note the `D`). See [`p3-ha-scope.md`](p3-ha-scope.md) and
 |---|---|---|
 | `ICEGRESD_HOST` · `--host` | `0.0.0.0` | Public listener bind address. |
 | `ICEGRESD_PORT` · `--port` | `5432` | Public port clients connect to. |
-| `ICEGRESD_MAX_CONNECTIONS` · `--max-connections` | `512` (`0` = unlimited) | Concurrent client connections. A client beyond the cap gets SQLSTATE 53300 `too_many_connections` after its startup packet, and the connection is closed. |
+| `ICEGRESD_MAX_CONNECTIONS` · `--max-connections` | `512` (`0` = unlimited) | Concurrent client connections. A client beyond the cap gets SQLSTATE 53300 `too_many_connections` after its startup packet, and the connection is closed. A client that has not authenticated holds its place for at most 15 s. |
 | `ICEGRESD_MAX_COMPUTES` · `--max-computes` | `32` (`0` = unlimited) | Branch and read-replica computes running or starting at once. A connection that would spawn one more gets 53300; the main compute is never refused. Keep it at or above `--read-replicas-max` plus the branches you expect to be awake. |
 | `ICEGRESD_MAX_SPAWNS_PER_WINDOW` · `--max-spawns-per-window` | `30` (`0` = unlimited) | Branch and read-replica compute spawns admitted per `--spawn-window-secs` (sliding window). Spawns beyond it get 53300. Supervised restarts of a crashed compute are not counted. |
 | `ICEGRESD_SPAWN_WINDOW_SECS` · `--spawn-window-secs` | `60` | Length of the spawn-rate window. Must be > 0 when the spawn cap is on. |
@@ -271,8 +271,8 @@ clients authenticate (SCRAM-SHA-256) against icegresd **before** any compute
 is spawned or woken; a failed password or an unknown user gets 28P01 and
 wakes nothing. Failures back off per client IP, as on `icegres serve`: each
 recent failure adds 250 ms before that IP's next exchange (at most 5 s), and
-failures decay after 60 s. icegresd then authenticates to the compute as that
-user, so the
+failures decay after 60 s. A client has 15 s from connecting to a verified
+exchange. icegresd then authenticates to the compute as that user, so the
 computes must use the same auth file (in process mode they inherit it; in
 Kubernetes mode give the icegresd pod and the compute pods the same file).
 Without it, icegresd forwards the session and authentication, if any, runs

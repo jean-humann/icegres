@@ -36,7 +36,8 @@
 //!   icegresd itself before anything is spawned or woken: a wrong password
 //!   or an unknown user gets 28P01 and costs one exchange, never a fork.
 //!   Failures back off per client IP like `icegres serve` (250 ms more per
-//!   recent failure, at most 5 s, decaying after a minute).
+//!   recent failure, at most 5 s, decaying after a minute), and a client
+//!   has 15 s from accept to a verified exchange.
 //!   icegresd then authenticates to the compute with the same user's
 //!   credentials (the computes read the same file). Without the variable,
 //!   icegresd does not authenticate and whatever the compute demands runs
@@ -1284,15 +1285,18 @@ async fn run_serve(mut args: ServeArgs) -> Result<()> {
 /// connection with the original startup bytes forwarded verbatim; splice.
 async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream, peer: IpAddr) -> Result<()> {
     let _ = client.set_nodelay(true);
-    let startup =
-        match tokio::time::timeout(Duration::from_secs(10), read_startup(&mut client)).await {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
-                send_pg_error(&mut client, "08P01", &format!("icegresd: {e}")).await;
-                return Err(e);
-            }
-            Err(_) => bail!("timed out waiting for the client startup message"),
-        };
+    // One deadline from accept to authenticated: a client that has not
+    // proven who it is holds a --max-connections permit for at most this
+    // long (startup packet, throttle backoff and SCRAM exchange together).
+    let auth_deadline = tokio::time::Instant::now() + CLIENT_AUTH_TIMEOUT;
+    let startup = match tokio::time::timeout_at(auth_deadline, read_startup(&mut client)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            send_pg_error(&mut client, "08P01", &format!("icegresd: {e}")).await;
+            return Err(e);
+        }
+        Err(_) => bail!("timed out waiting for the client startup message"),
+    };
 
     if !daemon.is_leader() {
         // Standby (or freshly demoted): never route, never wake. 57P03
@@ -1337,8 +1341,8 @@ async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream, peer: IpAddr)
     let upstream_password = match &daemon.auth {
         Some(auth) => {
             let user = startup.user.clone().unwrap_or_default();
-            match tokio::time::timeout(
-                Duration::from_secs(30),
+            match tokio::time::timeout_at(
+                auth_deadline,
                 authenticate_throttled(auth, &daemon.auth_throttle, peer, &mut client, &user),
             )
             .await
@@ -2704,6 +2708,13 @@ fn ephemeral_port() -> Result<u16> {
         .context("could not allocate an ephemeral port")?;
     Ok(l.local_addr()?.port())
 }
+
+/// How long a client may take from accept to a verified SCRAM exchange,
+/// throttle backoff (at most 5 s) included. PostgreSQL allows a minute
+/// (`authentication_timeout`); a SCRAM exchange is two round trips, so this
+/// is generous and caps how long an unauthenticated connection holds a
+/// --max-connections permit.
+const CLIENT_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Run the client's SCRAM exchange behind the per-IP failure backoff: a
 /// peer that recently failed waits first, and a wrong password or unknown
