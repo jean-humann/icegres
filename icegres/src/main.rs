@@ -1627,16 +1627,20 @@ fn query_hooks(
     if read_only {
         hooks.push(Arc::new(authz::ReadOnlyHook));
     }
-    // 0. AuthzHook runs FIRST so an unauthorized statement is rejected (42501)
-    //    before any rewrite, buffering, or planning touches it.
-    if enforce_pk {
-        hooks.push(Arc::new(authz::ConstraintHook));
-    }
+    // 0. AuthzHook runs FIRST among the policy gates (after only the
+    //    statement-form read-only gate) so an unauthorized statement is
+    //    rejected (42501) before the constraint policy, any rewrite,
+    //    buffering, or planning touches it: an ungranted principal learns
+    //    nothing about the --enforce-pk posture. Flight's check_sql applies
+    //    the same order.
     if let Some(a) = authorizer {
         hooks.push(Arc::new(authz::AuthzHook::new(
             a,
             context::DEFAULT_SCHEMA.to_string(),
         )));
+    }
+    if enforce_pk {
+        hooks.push(Arc::new(authz::ConstraintHook));
     }
     if let Some(buf) = &write_buffer {
         hooks.push(Arc::new(buffer::BufferHook::new(
