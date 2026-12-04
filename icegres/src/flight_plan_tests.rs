@@ -131,3 +131,109 @@ async fn prepared_statement_executed_twice_is_correct() {
     }
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
 }
+
+/// One text, two parses: PostgreSQL ends the `--` comment at the bare `\r`
+/// (one row), sqlparser's Generic dialect runs it to `\n` (a UNION of two).
+const DIALECT_SPLIT: &str = "SELECT 1 AS v --x\r/*\nUNION ALL SELECT 2 AS v\n-- */";
+
+async fn rows(ctx: &SessionContext, plan: Arc<dyn ExecutionPlan>) -> usize {
+    datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .unwrap()
+        .iter()
+        .map(|b| b.num_rows())
+        .sum()
+}
+
+/// The planner plans the AST `check_sql` gated, never the text: on a
+/// Generic-dialect session, every FlightPlanner entry point still answers
+/// the one-row statement the PostgreSQL parse saw.
+#[tokio::test]
+async fn flight_planner_plans_the_checked_ast_not_the_text() {
+    let ctx = SessionContext::new();
+    let generic = ctx
+        .sql(DIALECT_SPLIT)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        generic.iter().map(|b| b.num_rows()).sum::<usize>(),
+        2,
+        "a Generic re-parse of the text sees the two-row UNION"
+    );
+    let planner = FlightPlanner::from_env();
+    let checked = checked(DIALECT_SPLIT);
+    assert_eq!(checked.stmts.len(), 1);
+
+    let plan = planner.physical_plan(&ctx, &checked, "test").await.unwrap();
+    assert_eq!(
+        rows(&ctx, plan).await,
+        1,
+        "physical_plan re-parsed the text"
+    );
+
+    let (_, pinned) = planner.plan_for_schema(&ctx, &checked).await.unwrap();
+    let pinned = pinned.expect("a table-less SELECT is pinned");
+    let handle = planner.stash_plan(owner(DIALECT_SPLIT), pinned);
+    let stashed = planner.take_stashed(&handle, &owner(DIALECT_SPLIT));
+    assert!(stashed.is_some());
+    let plan = planner.ticket_plan(&ctx, stashed, &checked).await.unwrap();
+    assert_eq!(
+        rows(&ctx, plan).await,
+        1,
+        "plan_for_schema re-parsed the text"
+    );
+
+    let plan = planner.ticket_plan(&ctx, None, &checked).await.unwrap();
+    assert_eq!(rows(&ctx, plan).await, 1, "ticket_plan re-parsed the text");
+}
+
+/// A stash entry is handed out only to the owner it was stashed for (SQL
+/// and principal); any other caller gets `None` and the entry stays.
+#[tokio::test]
+async fn flight_planner_stash_is_bound_to_its_owner() {
+    let ctx = SessionContext::new();
+    let planner = FlightPlanner::from_env();
+    let sql = "SELECT 'alice-only' AS v";
+    let (_, pinned) = planner.plan_for_schema(&ctx, &checked(sql)).await.unwrap();
+    let alice = StashOwner {
+        sql: sql.to_string(),
+        principal: Some("alice".to_string()),
+    };
+    let bound_to = StashOwner {
+        sql: sql.to_string(),
+        principal: Some("alice".to_string()),
+    };
+    let handle = planner.stash_plan(bound_to, pinned.expect("pinned"));
+    let present = || planner.stash.lock().unwrap().contains_key(&handle);
+    for (who, foreign) in [
+        (
+            "another principal",
+            StashOwner {
+                sql: sql.to_string(),
+                principal: Some("bob".to_string()),
+            },
+        ),
+        (
+            "no principal",
+            StashOwner {
+                sql: sql.to_string(),
+                principal: None,
+            },
+        ),
+        (
+            "other SQL",
+            StashOwner {
+                sql: "SELECT 'bob' AS v".to_string(),
+                principal: Some("alice".to_string()),
+            },
+        ),
+    ] {
+        assert!(planner.take_stashed(&handle, &foreign).is_none(), "{who}");
+        assert!(present(), "{who} must leave the entry in place");
+    }
+    assert!(planner.take_stashed(&handle, &alice).is_some());
+    assert!(!present(), "the owner consumes the entry");
+}
