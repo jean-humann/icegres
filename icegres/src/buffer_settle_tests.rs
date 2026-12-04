@@ -19,7 +19,9 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::memory::MemoryCatalogBuilder;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
-use iceberg::{Catalog, CatalogBuilder, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
+use iceberg::{
+    Catalog, CatalogBuilder, ErrorKind, NamespaceIdent, TableCreation, TableIdent, TableUpdate,
+};
 use iceberg_catalog_rest::CommitTableRequest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -184,7 +186,7 @@ async fn catalog_endpoint(
     inner: Arc<dyn Catalog>,
     faults: Arc<FaultCatalog>,
     script: Vec<Step>,
-    posted: Arc<Mutex<Vec<i64>>>,
+    posted: Posted,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -192,7 +194,7 @@ async fn catalog_endpoint(
         for step in script {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = read_request(&mut socket).await;
-            posted.lock().unwrap().push(snapshot_id_of(&request));
+            posted.lock().unwrap().push(request.clone());
             match step {
                 Step::ApplyThenLose { fail_loads } => {
                     assert!(apply(&inner, &request).await);
@@ -218,6 +220,13 @@ async fn catalog_endpoint(
         }
     });
     (url, server)
+}
+
+/// Every commit request the endpoint received, in order.
+type Posted = Arc<Mutex<Vec<CommitTableRequest>>>;
+
+fn posted_ids(posted: &Posted) -> Vec<i64> {
+    posted.lock().unwrap().iter().map(snapshot_id_of).collect()
 }
 
 fn snapshot_id_of(request: &CommitTableRequest) -> i64 {
@@ -255,11 +264,7 @@ impl Fixture {
             .await
             .unwrap();
         let schema = Schema::builder()
-            .with_fields(vec![Arc::new(NestedField::required(
-                1,
-                "id",
-                Type::Primitive(PrimitiveType::Long),
-            ))])
+            .with_fields(vec![id_field()])
             .build()
             .unwrap();
         let table = inner
@@ -340,6 +345,67 @@ impl Fixture {
     fn uncertain(&self, buffer: &WriteBuffer) -> bool {
         buffer.uncertain.lock().unwrap().contains_key(&self.ident)
     }
+
+    /// A metadata-only commit that makes `schema` current (another client's
+    /// ALTER TABLE: no data, so the branch head does not move). An equal
+    /// schema already in the table gets its old id back.
+    fn set_schema(&self, schema: Schema) -> CommitTableRequest {
+        CommitTableRequest {
+            identifier: Some(self.ident.clone()),
+            requirements: Vec::new(),
+            updates: vec![
+                TableUpdate::AddSchema { schema },
+                TableUpdate::SetCurrentSchema { schema_id: -1 },
+            ],
+        }
+    }
+
+    /// The `id` column again, now declared as the table's identifier field:
+    /// a new schema id whose rows have the same Arrow shape, so buffered
+    /// rows still fit it.
+    fn keyed_schema() -> Schema {
+        Schema::builder()
+            .with_fields(vec![id_field()])
+            .with_identifier_field_ids(vec![1])
+            .build()
+            .unwrap()
+    }
+
+    /// A metadata-only commit that makes schema `schema_id` current again.
+    fn revert_schema(&self, schema_id: i32) -> CommitTableRequest {
+        CommitTableRequest {
+            identifier: Some(self.ident.clone()),
+            requirements: Vec::new(),
+            updates: vec![TableUpdate::SetCurrentSchema { schema_id }],
+        }
+    }
+
+    async fn current_schema_id(&self) -> i32 {
+        self.inner
+            .load_table(&self.ident)
+            .await
+            .unwrap()
+            .metadata()
+            .current_schema_id()
+    }
+
+    /// Whether a scan of the table's current metadata would still add the
+    /// buffer's retained rows on top of it (it must not once they landed).
+    async fn overlays(&self, buffer: &WriteBuffer) -> bool {
+        let table = self.inner.load_table(&self.ident).await.unwrap();
+        buffer
+            .overlay(&self.ident, table.metadata())
+            .unwrap()
+            .is_some_and(|overlay| overlay.batches.iter().any(|b| b.num_rows() > 0))
+    }
+}
+
+fn id_field() -> Arc<NestedField> {
+    Arc::new(NestedField::required(
+        1,
+        "id",
+        Type::Primitive(PrimitiveType::Long),
+    ))
 }
 
 // The catalog accepted the commit, the response was lost, and the client's
@@ -348,7 +414,7 @@ impl Fixture {
 #[tokio::test]
 async fn ambiguous_flush_that_landed_is_settled_without_a_second_post() {
     let fx = Fixture::new().await;
-    let posted = Arc::new(Mutex::new(Vec::new()));
+    let posted: Posted = Arc::new(Mutex::new(Vec::new()));
     let (url, server) = catalog_endpoint(
         fx.inner.clone(),
         fx.faults.clone(),
@@ -373,7 +439,7 @@ async fn ambiguous_flush_that_landed_is_settled_without_a_second_post() {
 #[tokio::test]
 async fn ambiguous_flush_is_settled_by_a_later_tick_without_a_restart() {
     let fx = Fixture::new().await;
-    let posted = Arc::new(Mutex::new(Vec::new()));
+    let posted: Posted = Arc::new(Mutex::new(Vec::new()));
     let (url, server) = catalog_endpoint(
         fx.inner.clone(),
         fx.faults.clone(),
@@ -414,7 +480,7 @@ async fn ambiguous_flush_that_did_not_land_is_recommitted_once() {
     .await
     .unwrap()
     .expect("a non-empty append prepares a commit");
-    let posted = Arc::new(Mutex::new(Vec::new()));
+    let posted: Posted = Arc::new(Mutex::new(Vec::new()));
     let (url, server) = catalog_endpoint(
         fx.inner.clone(),
         fx.faults.clone(),
@@ -431,7 +497,7 @@ async fn ambiguous_flush_that_did_not_land_is_recommitted_once() {
     server.await.unwrap();
     assert!(!fx.uncertain(&buffer));
     assert!(!buffer.has_pending());
-    let posted = posted.lock().unwrap().clone();
+    let posted = posted_ids(&posted);
     assert_eq!(posted.len(), 2);
     assert_ne!(posted[0], posted[1], "a fresh commit on the new head");
     assert_eq!(fx.committed().await, (vec![1, 2, 3, 100], 2));
@@ -443,7 +509,7 @@ async fn ambiguous_flush_that_did_not_land_is_recommitted_once() {
 #[tokio::test]
 async fn ambiguous_flush_still_at_its_parent_reposts_the_same_commit() {
     let fx = Fixture::new().await;
-    let posted = Arc::new(Mutex::new(Vec::new()));
+    let posted: Posted = Arc::new(Mutex::new(Vec::new()));
     let (url, server) = catalog_endpoint(
         fx.inner.clone(),
         fx.faults.clone(),
@@ -457,8 +523,173 @@ async fn ambiguous_flush_still_at_its_parent_reposts_the_same_commit() {
     server.await.unwrap();
     assert!(!fx.uncertain(&buffer));
     assert!(!buffer.has_pending());
-    let posted = posted.lock().unwrap().clone();
+    let posted = posted_ids(&posted);
     assert_eq!(posted.len(), 2);
     assert_eq!(posted[0], posted[1], "the identical commit was re-posted");
+    assert_eq!(fx.committed().await, (vec![1, 2, 3], 1));
+}
+
+// The POST was lost before it applied, and another client changed the
+// table's schema without committing data: the branch still points at the
+// commit's parent, but the commit's schema requirement fails. The flush
+// rebases the same rows onto the new schema as a second request asserting
+// the SAME parent, and that copy lands. The delayed original can then never
+// apply, even after the old schema id becomes current again.
+#[tokio::test]
+async fn ambiguous_flush_after_a_schema_change_lands_rebased_once() {
+    let fx = Fixture::new().await;
+    let posted: Posted = Arc::new(Mutex::new(Vec::new()));
+    let (url, server) = catalog_endpoint(
+        fx.inner.clone(),
+        fx.faults.clone(),
+        vec![
+            Step::ApplyForeignThenLose(Box::new(fx.set_schema(Fixture::keyed_schema()))),
+            Step::Apply,
+        ],
+        posted.clone(),
+    )
+    .await;
+    let buffer = fx.buffer(url);
+    fx.buffer_rows(&buffer, &[1, 2, 3]);
+    buffer.flush_now().await.unwrap();
+    server.await.unwrap();
+    assert!(!fx.uncertain(&buffer), "the table is unblocked");
+    assert!(!buffer.has_pending());
+    let ids = posted_ids(&posted);
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1], "the rows were rebased into a new snapshot");
+    assert_eq!(fx.current_schema_id().await, 1);
+    assert_eq!(fx.committed().await, (vec![1, 2, 3], 1));
+    assert!(
+        !fx.overlays(&buffer).await,
+        "the generation is tagged with the snapshot that landed"
+    );
+    // Revert check: the old schema id is current again, and the delayed
+    // original finally reaches the catalog. Its parent assertion fails.
+    let original = posted.lock().unwrap()[0].clone();
+    assert!(apply(&fx.inner, &fx.revert_schema(0)).await);
+    assert_eq!(fx.current_schema_id().await, 0);
+    assert!(
+        !apply(&fx.inner, &original).await,
+        "the original can never apply"
+    );
+    assert_eq!(fx.committed().await, (vec![1, 2, 3], 1));
+}
+
+// Revert check: as above, but the rebased copy is lost too. Then the old
+// schema id becomes current again and the DELAYED ORIGINAL lands. Iceberg
+// allows this (set-current-schema accepts any schema id still in the
+// table), so a schema mismatch was never proof of rejection. The next tick
+// finds the original's snapshot among the candidates and settles it as
+// landed. The rebased copy asserts the same parent and can never apply.
+#[tokio::test]
+async fn schema_revert_lets_the_delayed_original_land_and_nothing_twice() {
+    let fx = Fixture::new().await;
+    let posted: Posted = Arc::new(Mutex::new(Vec::new()));
+    let (url, server) = catalog_endpoint(
+        fx.inner.clone(),
+        fx.faults.clone(),
+        vec![
+            Step::ApplyForeignThenLose(Box::new(fx.set_schema(Fixture::keyed_schema()))),
+            Step::Lose,
+        ],
+        posted.clone(),
+    )
+    .await;
+    let buffer = fx.buffer(url);
+    fx.buffer_rows(&buffer, &[1, 2, 3]);
+    let err = buffer.flush_now().await.unwrap_err();
+    assert!(err.downcast_ref::<CommitUnknown>().is_some(), "{err:#}");
+    server.await.unwrap();
+    assert!(fx.uncertain(&buffer), "quarantined while unknown");
+    let (original, rebased) = {
+        let posted = posted.lock().unwrap();
+        assert_eq!(posted.len(), 2, "the original, then one rebased copy");
+        (posted[0].clone(), posted[1].clone())
+    };
+    assert_ne!(snapshot_id_of(&original), snapshot_id_of(&rebased));
+    assert_eq!(
+        buffer.uncertain.lock().unwrap()[&fx.ident].len(),
+        2,
+        "both copies stay candidates"
+    );
+    assert!(apply(&fx.inner, &fx.revert_schema(0)).await);
+    assert!(
+        apply(&fx.inner, &original).await,
+        "the delayed original lands"
+    );
+    // No endpoint is listening any more: the settle must not need a POST.
+    buffer.flush_now().await.unwrap();
+    assert!(!fx.uncertain(&buffer), "the next tick unblocks the table");
+    assert!(!buffer.has_pending());
+    assert!(!fx.overlays(&buffer).await);
+    assert!(
+        !apply(&fx.inner, &rebased).await,
+        "the rebased copy can never apply"
+    );
+    assert_eq!(fx.committed().await, (vec![1, 2, 3], 1));
+}
+
+// The reviewer's scenario: another client adds a column, which the buffered
+// rows no longer fit. The flush cannot rebase them, so it stays unknown and
+// posts nothing that cannot apply (the old code re-posted the original for
+// a 409 on every tick). Dropping the column again brings back an equal
+// schema, which reuses the old schema id: the original's requirements hold
+// again and the next tick re-posts it, landing the rows once.
+#[tokio::test]
+async fn incompatible_schema_change_stays_unknown_until_the_schema_returns() {
+    let fx = Fixture::new().await;
+    let original_schema = fx
+        .inner
+        .load_table(&fx.ident)
+        .await
+        .unwrap()
+        .metadata()
+        .current_schema()
+        .as_ref()
+        .clone();
+    let widened = Schema::builder()
+        .with_fields(vec![
+            id_field(),
+            Arc::new(NestedField::optional(
+                2,
+                "note",
+                Type::Primitive(PrimitiveType::String),
+            )),
+        ])
+        .build()
+        .unwrap();
+    let posted: Posted = Arc::new(Mutex::new(Vec::new()));
+    let (url, server) = catalog_endpoint(
+        fx.inner.clone(),
+        fx.faults.clone(),
+        vec![
+            Step::ApplyForeignThenLose(Box::new(fx.set_schema(widened))),
+            Step::Apply,
+        ],
+        posted.clone(),
+    )
+    .await;
+    let buffer = fx.buffer(url);
+    fx.buffer_rows(&buffer, &[1, 2, 3]);
+    let err = buffer.flush_now().await.unwrap_err();
+    assert!(err.downcast_ref::<CommitUnknown>().is_some(), "{err:#}");
+    assert!(fx.uncertain(&buffer), "quarantined while unknown");
+    assert_eq!(posted.lock().unwrap().len(), 1, "no copy that cannot apply");
+    assert_eq!(fx.committed().await, (vec![], 0));
+    // ALTER TABLE DROP COLUMN: the equal schema gets its old id back.
+    assert!(apply(&fx.inner, &fx.set_schema(original_schema)).await);
+    assert_eq!(
+        fx.current_schema_id().await,
+        0,
+        "the asserted id is current again"
+    );
+    buffer.flush_now().await.unwrap();
+    server.await.unwrap();
+    assert!(!fx.uncertain(&buffer));
+    assert!(!buffer.has_pending());
+    let ids = posted_ids(&posted);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1], "the identical original was re-posted");
     assert_eq!(fx.committed().await, (vec![1, 2, 3], 1));
 }
