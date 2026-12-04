@@ -21,7 +21,9 @@
 #     --output type=local,dest=out .     # writes out/sbom.spdx.json
 
 # Base images are pinned by digest, not only by tag, so a rebuild of the same
-# commit pulls the same bytes; the tag stays for humans. Read a new digest with
+# commit starts from the same bytes; the tag stays for humans. The apt packages
+# of the runtime stage are not pinned: they come from the current Debian
+# archive at build time. Read a new digest with
 # `docker buildx imagetools inspect <image:tag>`. The builder matches
 # rust-toolchain.toml; TLS is rustls (pure Rust), so no system OpenSSL.
 ARG RUST_IMAGE=docker.io/library/rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
