@@ -187,6 +187,8 @@ impl ProxyAuth {
             ));
         }
 
+        check_client_first(client_first)?;
+
         let (expected, known) = self.verifier(user);
         let (server_first, waiting) = ScramServerAuth::new()
             .on_client_first_message(client_first, expected)
@@ -196,6 +198,7 @@ impl ProxyAuth {
         write_message(client, b'R', &cont).await.map_err(protocol)?;
 
         let client_final = read_password_message(client).await?;
+        check_client_final_nonce(&server_first, &client_final)?;
         match waiting.on_client_final_message(&client_final) {
             Ok(server_final) if known => {
                 let mut fin = AUTH_SASL_FINAL.to_be_bytes().to_vec();
@@ -260,6 +263,51 @@ where
 #[cfg(test)]
 fn is_auth_ok(raw: &[u8]) -> bool {
     raw.len() >= 9 && raw[0] == b'R' && auth_code(&raw[5..]) == Some(AUTH_OK)
+}
+
+/// RFC 5802 checks pgwire's `ScramServerAuth` leaves out of the
+/// client-first-message. icegresd offers SCRAM-SHA-256 without -PLUS, so a
+/// client that asks for channel binding (`p=`) is refused rather than bound
+/// to nothing, and so is an authorization identity (`a=`), which PostgreSQL
+/// does not support either. Neither check depends on the user, so the
+/// answer reveals nothing about which users exist.
+fn check_client_first(client_first: &[u8]) -> Result<(), Rejection> {
+    let malformed = || Rejection::Protocol("malformed SCRAM client-first-message".into());
+    let text = std::str::from_utf8(client_first).map_err(|_| malformed())?;
+    let mut gs2 = text.splitn(3, ',');
+    let cbind = gs2.next().ok_or_else(malformed)?;
+    let authzid = gs2.next().ok_or_else(malformed)?;
+    if cbind.starts_with("p=") {
+        return Err(Rejection::Protocol(
+            "the client requires channel binding, but SCRAM-SHA-256-PLUS is not offered".into(),
+        ));
+    }
+    if !authzid.is_empty() {
+        return Err(Rejection::Protocol(
+            "SCRAM authorization identities are not supported".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The client-final-message must carry the nonce of the server-first one
+/// (RFC 5802 §5.1), which pgwire does not check. Its proof binds the
+/// server-first, so a mismatch could not pass anyway; refusing it outright
+/// keeps the exchange to the protocol.
+fn check_client_final_nonce(server_first: &str, client_final: &[u8]) -> Result<(), Rejection> {
+    // server-first = [reserved-mext ","] nonce "," salt "," iteration-count
+    let sent = server_first.split(',').find_map(|a| a.strip_prefix("r="));
+    // client-final = channel-binding "," nonce ["," extensions] "," proof
+    let echoed = std::str::from_utf8(client_final)
+        .ok()
+        .and_then(|s| s.split(',').nth(1))
+        .and_then(|a| a.strip_prefix("r="));
+    match (sent, echoed) {
+        (Some(sent), Some(echoed)) if sent == echoed => Ok(()),
+        _ => Err(Rejection::Protocol(
+            "SCRAM client-final nonce does not match the server's".into(),
+        )),
+    }
 }
 
 fn auth_code(body: &[u8]) -> Option<i32> {
@@ -434,6 +482,66 @@ mod tests {
             Some(&tokio_postgres::error::SqlState::INVALID_PASSWORD)
         );
         assert_eq!(server.await.unwrap(), Err(Rejection::Password));
+    }
+
+    /// Send a StartupMessage for `user`, read the SASL offer, and answer it
+    /// with `client_first` as the SCRAM-SHA-256 client-first-message.
+    async fn raw_client_first(port: u16, user: &str, client_first: &[u8]) -> TcpStream {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut startup = 196_608u32.to_be_bytes().to_vec();
+        startup.extend_from_slice(format!("user\0{user}\0database\0icegres\0\0").as_bytes());
+        let mut raw = ((startup.len() + 4) as u32).to_be_bytes().to_vec();
+        raw.extend_from_slice(&startup);
+        s.write_all(&raw).await.unwrap();
+        let (_, body) = read_backend_message(&mut s).await.unwrap();
+        assert_eq!(auth_code(&body), Some(AUTH_SASL));
+        let mut initial = SCRAM_SHA_256.as_bytes().to_vec();
+        initial.push(0);
+        initial.extend_from_slice(&(client_first.len() as i32).to_be_bytes());
+        initial.extend_from_slice(client_first);
+        write_message(&mut s, b'p', &initial).await.unwrap();
+        s
+    }
+
+    #[tokio::test]
+    async fn channel_binding_and_an_authorization_identity_are_refused() {
+        for (client_first, why) in [
+            (
+                &b"p=tls-server-end-point,,n=,r=abcdefghijkl"[..],
+                "channel binding",
+            ),
+            (&b"n,a=bob,n=,r=abcdefghijkl"[..], "authorization identit"),
+        ] {
+            let (port, server) = serve_once(auth()).await;
+            let s = raw_client_first(port, "alice", client_first).await;
+            // Give the server the message, then hang up: a server that kept
+            // going would wait for a client-final and fail on EOF instead.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            drop(s);
+            match server.await.unwrap() {
+                Err(Rejection::Protocol(m)) => assert!(m.contains(why), "{why}: {m}"),
+                other => panic!("{why}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_final_with_another_nonce_is_refused() {
+        let (port, server) = serve_once(auth()).await;
+        let mut scram = ScramSha256::new(b"s3cret", ChannelBinding::unsupported());
+        let mut s = raw_client_first(port, "alice", scram.message()).await;
+        let (_, body) = read_backend_message(&mut s).await.unwrap();
+        assert_eq!(auth_code(&body), Some(AUTH_SASL_CONTINUE));
+        // Extend the server's nonce: still prefixed by the client's, so the
+        // client half accepts it and echoes it back in its final message.
+        let server_first = std::str::from_utf8(&body[4..]).unwrap();
+        let altered = server_first.replacen(",s=", "x,s=", 1);
+        scram.update(altered.as_bytes()).unwrap();
+        write_message(&mut s, b'p', scram.message()).await.unwrap();
+        match server.await.unwrap() {
+            Err(Rejection::Protocol(m)) => assert!(m.contains("nonce"), "{m}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
