@@ -22,6 +22,8 @@
 #     go >= 1.24, and network; go may auto-download its 1.26 toolchain)
 # If no path yields tools, every leg SKIPs with a loud reason and exit 0
 # — the P3 PR gate itself must run on a box where bootstrap succeeds.
+# ICEGRES_HELM_REQUIRE=1 (set by CI) turns that SKIP into a FAIL, so a broken
+# bootstrap can never pass the gate silently.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -46,7 +48,12 @@ PASS=0; FAIL=0
 ok()   { PASS=$((PASS+1)); echo "ok  $1"; }
 bad()  { FAIL=$((FAIL+1)); echo "FAIL $1"; }
 die()  { echo "FATAL: $1" >&2; exit 1; }
-skip_all() { echo "SKIP tests/helm.sh entirely: $1 (the P3 PR gate must run where bootstrap succeeds)"; exit 0; }
+skip_all() {
+    if [ "${ICEGRES_HELM_REQUIRE:-0}" = 1 ]; then
+        echo "FAIL tests/helm.sh: $1 (ICEGRES_HELM_REQUIRE=1 forbids skipping)"; exit 1
+    fi
+    echo "SKIP tests/helm.sh entirely: $1 (the P3 PR gate must run where bootstrap succeeds)"; exit 0
+}
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
