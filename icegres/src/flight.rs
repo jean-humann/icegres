@@ -469,6 +469,39 @@ struct StashedPlan {
     tables: Vec<(String, MetadataVersion)>,
 }
 
+/// A Flight SQL statement after [`FlightSqlServiceImpl::check_sql`]: the
+/// text (plan-cache key, logs) and the AST every gate inspected. Planning
+/// and DML routing read `stmts`, never re-parse `sql`, so the statement
+/// that runs is the statement that was authorized.
+struct CheckedSql {
+    sql: String,
+    stmts: Vec<sqlparser::ast::Statement>,
+}
+
+impl CheckedSql {
+    /// The single statement to plan, as a DataFusion statement. Multiple
+    /// statements are refused exactly as `SessionContext::sql` refuses them.
+    fn df_statement(&self) -> Result<datafusion::sql::parser::Statement, Status> {
+        match self.stmts.as_slice() {
+            [stmt] => Ok(datafusion::sql::parser::Statement::Statement(Box::new(
+                stmt.clone(),
+            ))),
+            [] => Err(Status::invalid_argument(
+                "planning failed: no SQL statements were provided in the query string",
+            )),
+            _ => Err(Status::invalid_argument(
+                "planning failed: only a single SQL statement is supported per request",
+            )),
+        }
+    }
+
+    /// The UPDATE/DELETE this statement routes to the copy-on-write engine,
+    /// if it is one (from the checked AST).
+    fn single_dml(&self) -> Result<Option<(crate::overwrite::DmlStatement, &'static str)>, Status> {
+        dml::single_dml(&self.stmts).map_err(|e| Status::invalid_argument(format!("{e:#}")))
+    }
+}
+
 impl StashedPlan {
     /// Consume the one-shot plan iff it is still sound to execute: within
     /// [`STASH_TTL`] AND every planned table still at its plan-time version
@@ -568,19 +601,30 @@ impl FlightSqlServiceImpl {
         ))
     }
 
-    /// Gate a SQL statement against the ReBAC policy (no-op when authz is
-    /// disabled). Parses `sql` with the same Postgres dialect the pgwire path
-    /// uses and denies on the first failed (action, table) check — the exact
-    /// enforcement `AuthzHook` applies on pgwire, so neither wire protocol can
-    /// reach a table the principal is not granted.
-    fn check_sql(&self, principal: &Option<String>, sql: &str) -> Result<(), Status> {
-        // Skip the parse entirely when nothing gates SQL (the common
-        // permissive, read-write path).
-        if !self.read_only && self.authorizer.is_none() && !self.engine.enforce_pk() {
-            return Ok(());
-        }
+    /// Parse `sql` ONCE with the Postgres dialect the pgwire path uses, gate
+    /// the resulting AST, and hand that same AST back for planning.
+    ///
+    /// Every gate below (read-only, ReBAC, `--enforce-pk` routing) reads the
+    /// AST, and every Flight execution path plans from the returned
+    /// [`CheckedSql`] (`statement_to_plan`), never from the text again. Two
+    /// parses of one string can disagree: under sqlparser's Generic dialect
+    /// a `--` comment runs to `\n`, under PostgreSQL it also ends at a bare
+    /// `\r`, so `SELECT a FROM allowed --x\r/*\nUNION ALL SELECT a FROM
+    /// secret\n-- */` is a one-table read to the gate and a two-table read
+    /// to a Generic re-parse. Planning the checked AST closes that class of
+    /// gap for every dialect quirk, not just this one.
+    ///
+    /// ReBAC denies on the first failed (action, table) check — the exact
+    /// enforcement `AuthzHook` applies on pgwire, so neither wire protocol
+    /// can reach a table the principal is not granted.
+    fn check_sql(&self, principal: &Option<String>, sql: &str) -> Result<CheckedSql, Status> {
         let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql)
             .map_err(|e| Status::invalid_argument(format!("sql parse error: {e}")))?;
+        let checked = CheckedSql {
+            sql: sql.to_string(),
+            stmts,
+        };
+        let stmts = &checked.stmts;
 
         // Read-only enforcement (--read-only): reject anything that is not a
         // pure read BEFORE authz and independently of whether authz is
@@ -592,7 +636,7 @@ impl FlightSqlServiceImpl {
         // ALTER, TRUNCATE) is refused here rather than left to the engine's
         // incidental non-support of it.
         if self.read_only {
-            for stmt in &stmts {
+            for stmt in stmts {
                 if !authz::is_read_only(stmt) {
                     return Err(Status::permission_denied(
                         "this Flight endpoint is read-only (--read-only): only read \
@@ -602,32 +646,35 @@ impl FlightSqlServiceImpl {
             }
         }
 
+        // ReBAC before the constraint policy — the same order as the pgwire
+        // hook chain (main.rs `query_hooks`): an ungranted principal gets the
+        // permission denial and learns nothing about the constraint posture.
+        if let Some(authorizer) = &self.authorizer {
+            authz::check_namespace(&self.ctx, &self.default_namespace)
+                .map_err(|e| Status::permission_denied(e.to_string()))?;
+            let user = principal.as_deref().unwrap_or("");
+            for stmt in stmts {
+                match authorizer.authorize_sql(user, stmt, &self.default_namespace) {
+                    authz::Decision::Allow => {}
+                    authz::Decision::Unsupported(reason) => {
+                        return Err(Status::permission_denied(reason))
+                    }
+                    authz::Decision::Deny { action, target } => {
+                        return Err(Status::permission_denied(authz::deny_message(
+                            user, action, &target,
+                        )))
+                    }
+                }
+            }
+        }
+
         if self.engine.enforce_pk() {
-            for stmt in &stmts {
+            for stmt in stmts {
                 authz::check_constraint_statement(stmt, &self.ctx, &self.default_namespace)
                     .map_err(|e| Status::permission_denied(e.to_string()))?;
             }
         }
-        let Some(authorizer) = &self.authorizer else {
-            return Ok(());
-        };
-        authz::check_namespace(&self.ctx, &self.default_namespace)
-            .map_err(|e| Status::permission_denied(e.to_string()))?;
-        let user = principal.as_deref().unwrap_or("");
-        for stmt in &stmts {
-            match authorizer.authorize_sql(user, stmt, &self.default_namespace) {
-                authz::Decision::Allow => {}
-                authz::Decision::Unsupported(reason) => {
-                    return Err(Status::permission_denied(reason))
-                }
-                authz::Decision::Deny { action, target } => {
-                    return Err(Status::permission_denied(authz::deny_message(
-                        user, action, &target,
-                    )))
-                }
-            }
-        }
-        Ok(())
+        Ok(checked)
     }
 
     /// Gate a tail-API read (which carries no SQL statement) as a read on
@@ -662,9 +709,17 @@ impl FlightSqlServiceImpl {
         )
     }
 
-    async fn plan(&self, sql: &str) -> Result<DataFrame, Status> {
+    /// Plan the checked statement to a DataFrame — `SessionContext::sql`
+    /// minus its own parse: the AST `check_sql` gated is the AST planned.
+    async fn plan(&self, checked: &CheckedSql) -> Result<DataFrame, Status> {
+        let logical = self
+            .ctx
+            .state()
+            .statement_to_plan(checked.df_statement()?)
+            .await
+            .map_err(|e| Status::invalid_argument(format!("planning failed: {e}")))?;
         self.ctx
-            .sql(sql)
+            .execute_logical_plan(logical)
             .await
             .map_err(|e| Status::invalid_argument(format!("planning failed: {e}")))
     }
@@ -678,13 +733,15 @@ impl FlightSqlServiceImpl {
     /// miss path; a hit records `plan_cache_hit`. The DoGet/execution path.
     async fn physical_plan(
         &self,
-        sql: &str,
+        checked: &CheckedSql,
         stage: &'static str,
     ) -> Result<Arc<dyn ExecutionPlan>, Status> {
         let timing = crate::timing::enabled();
         let t = timing.then(Instant::now);
         let state = self.ctx.state();
-        let key = PlanKey::from_state(&state, sql.to_string());
+        // Keyed by the text: one string always parses (Postgres dialect) to
+        // one AST, so the cached plan is this checked AST's plan.
+        let key = PlanKey::from_state(&state, checked.sql.clone());
         if let Some((plan, _schema, _tables)) = self.plans.lookup(&key) {
             // Rebuild internal nodes so per-instance execution state starts
             // fresh (plancache::reset_plan docs); leaf scans are reused.
@@ -696,7 +753,7 @@ impl FlightSqlServiceImpl {
             return Ok(plan);
         }
         let logical = state
-            .create_logical_plan(sql)
+            .statement_to_plan(checked.df_statement()?)
             .await
             .map_err(|e| Status::invalid_argument(format!("planning failed: {e}")))?;
         // Cacheability + versions BEFORE physical planning …
@@ -735,11 +792,14 @@ impl FlightSqlServiceImpl {
     /// not depend on the data snapshot; the pre-P1 wire shape) and the
     /// paired DoGet re-plans, which is where default mode's per-scan
     /// catalog check lives.
-    async fn plan_for_schema(&self, sql: &str) -> Result<(SchemaRef, Option<StashedPlan>), Status> {
+    async fn plan_for_schema(
+        &self,
+        checked: &CheckedSql,
+    ) -> Result<(SchemaRef, Option<StashedPlan>), Status> {
         let timing = crate::timing::enabled();
         let t = timing.then(Instant::now);
         let state = self.ctx.state();
-        let key = PlanKey::from_state(&state, sql.to_string());
+        let key = PlanKey::from_state(&state, checked.sql.clone());
         if let Some((plan, schema, tables)) = self.plans.lookup(&key) {
             // No reset here: execution resets at DoGet, so the cache's Arc
             // stays reusable.
@@ -760,7 +820,7 @@ impl FlightSqlServiceImpl {
         // touching the cap. Cache hits above return before this and never wait.
         let _permit = self.acquire_permit().await;
         let logical = state
-            .create_logical_plan(sql)
+            .statement_to_plan(checked.df_statement()?)
             .await
             .map_err(|e| Status::invalid_argument(format!("planning failed: {e}")))?;
         let Ok(tables) = plancache::analyze(&logical) else {
@@ -882,14 +942,12 @@ impl FlightSqlServiceImpl {
     /// through the copy-on-write engine and answer with a DataFusion-style
     /// one-row `count` batch — DataFusion itself plans these but cannot
     /// execute them (its Iceberg providers are append-only).
-    async fn dml_via_doget(&self, sql: &str) -> Result<Option<DoGetStream>, Status> {
-        if self.enforced_insert(sql)? {
-            let rows = self.execute_update(sql, None).await?;
+    async fn dml_via_doget(&self, checked: &CheckedSql) -> Result<Option<DoGetStream>, Status> {
+        if self.enforced_insert(checked) {
+            let rows = self.execute_update(checked, None).await?;
             return self.count_stream(rows).await.map(Some);
         }
-        let parsed =
-            dml::parse_single_dml(sql).map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
-        let Some((stmt, _tag)) = parsed else {
+        let Some((stmt, _tag)) = checked.single_dml()? else {
             return Ok(None);
         };
         self.reject_if_read_only()?;
@@ -979,16 +1037,14 @@ impl FlightSqlServiceImpl {
             .with_descriptor(descriptor))
     }
 
-    fn enforced_insert(&self, sql: &str) -> Result<bool, Status> {
-        if !self.engine.enforce_pk() {
-            return Ok(false);
-        }
-        let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        Ok(matches!(
-            stmts.as_slice(),
-            [sqlparser::ast::Statement::Insert(_)]
-        ))
+    /// Whether `--enforce-pk` routes this statement through the
+    /// constraint-checked INSERT path (read from the checked AST).
+    fn enforced_insert(&self, checked: &CheckedSql) -> bool {
+        self.engine.enforce_pk()
+            && matches!(
+                checked.stmts.as_slice(),
+                [sqlparser::ast::Statement::Insert(_)]
+            )
     }
 
     async fn count_stream(&self, rows: i64) -> Result<DoGetStream, Status> {
@@ -1005,11 +1061,13 @@ impl FlightSqlServiceImpl {
     /// and copy-on-write engine as the pgwire DmlHook (identical scope rules
     /// and sqlstate-typed errors); everything else executes through the
     /// session context (INSERT = iceberg-datafusion append, one commit).
-    async fn execute_update(&self, sql: &str, params: Option<ParamValues>) -> Result<i64, Status> {
+    async fn execute_update(
+        &self,
+        checked: &CheckedSql,
+        params: Option<ParamValues>,
+    ) -> Result<i64, Status> {
         self.reject_if_read_only()?;
-        let dml_stmt =
-            dml::parse_single_dml(sql).map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
-        if let Some((stmt, _tag)) = dml_stmt {
+        if let Some((stmt, _tag)) = checked.single_dml()? {
             if params.is_some() {
                 return Err(Status::unimplemented(
                     "parameterized UPDATE/DELETE ($n bind values) is not supported; \
@@ -1019,11 +1077,9 @@ impl FlightSqlServiceImpl {
             let outcome = self.engine.execute(&stmt).await.map_err(engine_status)?;
             return Ok(outcome.rows as i64);
         }
-        if self.enforced_insert(sql)? {
-            let stmt = Parser::parse_sql(&PostgreSqlDialect {}, sql)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?
-                .remove(0);
-            let ident = crate::txn::insert_target(&stmt).map_err(engine_status)?;
+        if self.enforced_insert(checked) {
+            let stmt = &checked.stmts[0];
+            let ident = crate::txn::insert_target(stmt).map_err(engine_status)?;
             let table = self
                 .engine
                 .catalog()
@@ -1031,7 +1087,7 @@ impl FlightSqlServiceImpl {
                 .await
                 .map_err(|e| Status::internal(format!("failed to load INSERT target: {e}")))?;
             let (planned_ident, batches) =
-                crate::txn::plan_insert_rows(&self.ctx, &stmt, params.as_ref())
+                crate::txn::plan_insert_rows(&self.ctx, stmt, params.as_ref())
                     .await
                     .map_err(engine_status)?;
             if planned_ident != ident {
@@ -1046,7 +1102,7 @@ impl FlightSqlServiceImpl {
                 .map_err(engine_status)?;
             return Ok(outcome.rows as i64);
         }
-        let mut df = self.plan(sql).await?;
+        let mut df = self.plan(checked).await?;
         if let Some(pv) = params {
             df = df
                 .with_param_values(pv)
@@ -1293,21 +1349,16 @@ impl FlightSqlService for FlightSqlServiceImpl {
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
         let principal = self.authorize(&request).await?;
-        let sql = query.query.clone();
-        self.check_sql(&principal, &sql)?;
-        debug!(%sql, "GetFlightInfo(CommandStatementQuery)");
+        let checked = self.check_sql(&principal, &query.query)?;
+        debug!(sql = %checked.sql, "GetFlightInfo(CommandStatementQuery)");
         // UPDATE/DELETE cannot physical-plan (append-only providers): keep
         // the historical shape — logical plan for the schema, raw-SQL ticket,
         // DoGet routes through the engine.
-        if dml::parse_single_dml(&sql)
-            .map_err(|e| Status::invalid_argument(format!("{e:#}")))?
-            .is_some()
-            || self.enforced_insert(&sql)?
-        {
-            let df = self.plan(&sql).await?;
+        if checked.single_dml()?.is_some() || self.enforced_insert(&checked) {
+            let df = self.plan(&checked).await?;
             let schema = df.schema().as_arrow().clone();
             let ticket = TicketStatementQuery {
-                statement_handle: sql.into_bytes().into(),
+                statement_handle: checked.sql.into_bytes().into(),
             };
             return Ok(Response::new(Self::make_info(
                 &schema,
@@ -1323,10 +1374,10 @@ impl FlightSqlService for FlightSqlServiceImpl {
         // TTL/eviction/restart degrades to a re-plan); ineligible
         // statements (default mode, overlays, volatile shapes) get a
         // raw-SQL ticket so DoGet always re-plans them against fresh state.
-        let (schema, pinned) = self.plan_for_schema(&sql).await?;
+        let (schema, pinned) = self.plan_for_schema(&checked).await?;
         let statement_handle = match pinned {
-            Some(entry) => encode_plan_ticket(&self.stash_plan(entry), &sql).into(),
-            None => sql.into_bytes().into(),
+            Some(entry) => encode_plan_ticket(&self.stash_plan(entry), &checked.sql).into(),
+            None => checked.sql.into_bytes().into(),
         };
         let ticket = TicketStatementQuery { statement_handle };
         Ok(Response::new(Self::make_info(
@@ -1345,9 +1396,9 @@ impl FlightSqlService for FlightSqlServiceImpl {
         let (handle, sql) = decode_plan_ticket(&ticket.statement_handle)?;
         // Authorization stays per-RPC: the ticket's SQL is re-checked even
         // when the plan itself comes from the stash.
-        self.check_sql(&principal, &sql)?;
+        let checked = self.check_sql(&principal, &sql)?;
         debug!(%sql, "DoGet(TicketStatementQuery)");
-        if let Some(stream) = self.dml_via_doget(&sql).await? {
+        if let Some(stream) = self.dml_via_doget(&checked).await? {
             return Ok(Response::new(stream));
         }
         // One-shot stash hit: execute the plan GetFlightInfo already built —
@@ -1366,7 +1417,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
         // Miss (version mismatch/expired/evicted/retried/foreign ticket):
         // re-plan — via the reusable SQL-keyed cache in freshness mode,
         // from scratch otherwise.
-        let plan = self.physical_plan(&sql, "flight_doget_plan").await?;
+        let plan = self.physical_plan(&checked, "flight_doget_plan").await?;
         Ok(Response::new(self.plan_to_stream(plan).await?))
     }
 
@@ -1380,9 +1431,8 @@ impl FlightSqlService for FlightSqlServiceImpl {
         request: Request<Action>,
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
         let principal = self.authorize(&request).await?;
-        let sql = query.query.clone();
-        self.check_sql(&principal, &sql)?;
-        debug!(%sql, "CreatePreparedStatement");
+        let checked = self.check_sql(&principal, &query.query)?;
+        debug!(sql = %checked.sql, "CreatePreparedStatement");
         // Plan for the dataset schema; a plan with untyped `$n` placeholders
         // that DataFusion cannot infer still yields a schema for SELECTs.
         // For plain (non-DML) statements, ALSO try to physical-plan now so
@@ -1390,22 +1440,19 @@ impl FlightSqlService for FlightSqlServiceImpl {
         // (ADBC's dbapi prepares EVERY statement, so this is the hot path).
         // DML and placeholder-bearing statements cannot physical-plan here;
         // they keep the logical-only schema pass.
-        let is_dml = dml::parse_single_dml(&sql)
-            .map_err(|e| Status::invalid_argument(format!("{e:#}")))?
-            .is_some()
-            || self.enforced_insert(&sql)?;
+        let is_dml = checked.single_dml()?.is_some() || self.enforced_insert(&checked);
         let (schema_ref, plan): (SchemaRef, Option<StashedPlan>) = if is_dml {
-            let df = self.plan(&sql).await?;
+            let df = self.plan(&checked).await?;
             (Arc::new(df.schema().as_arrow().clone()), None)
         } else {
             // Pins the create-time plan only when it is version-validatable
             // (freshness-mode eligible); otherwise DoGet re-plans against
             // fresh state. A statement plan_for_schema cannot plan at all
             // falls back to the upstream logical pass for the schema.
-            match self.plan_for_schema(&sql).await {
+            match self.plan_for_schema(&checked).await {
                 Ok((schema, pinned)) => (schema, pinned),
                 Err(_) => {
-                    let df = self.plan(&sql).await?;
+                    let df = self.plan(&checked).await?;
                     (Arc::new(df.schema().as_arrow().clone()), None)
                 }
             }
@@ -1418,7 +1465,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
         self.prepared.lock().expect("prepared lock").insert(
             handle.clone(),
             Prepared {
-                sql,
+                sql: checked.sql,
                 params: Vec::new(),
                 schema: schema_ref,
                 plan,
@@ -1504,9 +1551,12 @@ impl FlightSqlService for FlightSqlServiceImpl {
             // execute of the same handle re-plans for a fresh snapshot).
             (entry.sql.clone(), entry.params.clone(), entry.plan.take())
         };
-        self.check_sql(&principal, &sql)?;
+        // Re-checked per execute (grants may have changed since create, and
+        // the executing principal is the one authorized); the AST checked
+        // here is the one planned below.
+        let checked = self.check_sql(&principal, &sql)?;
         debug!(%sql, bound_rows = params.len(), "DoGet(CommandPreparedStatementQuery)");
-        if self.enforced_insert(&sql)? && !params.is_empty() {
+        if self.enforced_insert(&checked) && !params.is_empty() {
             if params.len() != 1 {
                 return Err(Status::unimplemented(
                     "bind one parameter row to a query INSERT",
@@ -1514,7 +1564,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
             }
             let rows = self
                 .execute_update(
-                    &sql,
+                    &checked,
                     Some(ParamValues::from(
                         params.into_iter().next().expect("one row"),
                     )),
@@ -1525,7 +1575,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
         // ADBC's dbapi prepares EVERY statement, so UPDATE/DELETE arrive
         // here too: same engine routing as the plain-statement flow.
         if params.is_empty() {
-            if let Some(stream) = self.dml_via_doget(&sql).await? {
+            if let Some(stream) = self.dml_via_doget(&checked).await? {
                 return Ok(Response::new(stream));
             }
             // Zero-params SELECT: execute the plan built at create time
@@ -1537,18 +1587,15 @@ impl FlightSqlService for FlightSqlServiceImpl {
                     .map_err(|e| Status::internal(format!("plan reset failed: {e}")))?;
                 return Ok(Response::new(self.plan_to_stream(plan).await?));
             }
-            let plan = self.physical_plan(&sql, "flight_doget_plan").await?;
+            let plan = self.physical_plan(&checked, "flight_doget_plan").await?;
             return Ok(Response::new(self.plan_to_stream(plan).await?));
-        } else if dml::parse_single_dml(&sql)
-            .map_err(|e| Status::invalid_argument(format!("{e:#}")))?
-            .is_some()
-        {
+        } else if checked.single_dml()?.is_some() {
             return Err(Status::unimplemented(
                 "parameterized UPDATE/DELETE ($n bind values) is not supported; \
                  inline the values",
             ));
         }
-        let mut df = self.plan(&sql).await?;
+        let mut df = self.plan(&checked).await?;
         match params.len() {
             0 => {}
             1 => {
@@ -1585,12 +1632,12 @@ impl FlightSqlService for FlightSqlServiceImpl {
                 .sql
                 .clone()
         };
-        self.check_sql(&principal, &sql)?;
+        let checked = self.check_sql(&principal, &sql)?;
         let batches = decode_put_stream(request.into_inner()).await?;
         let rows = batches_to_param_rows(&batches)?;
         debug!(%sql, bound_rows = rows.len(), "DoPut(CommandPreparedStatementUpdate)");
         if rows.is_empty() {
-            return self.execute_update(&sql, None).await;
+            return self.execute_update(&checked, None).await;
         }
         // One execution (= one Iceberg commit) per bound row: correct but
         // slow for bulk data — that is exactly what CommandStatementIngest
@@ -1598,7 +1645,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
         let mut affected = 0i64;
         for row in rows {
             affected += self
-                .execute_update(&sql, Some(ParamValues::from(row)))
+                .execute_update(&checked, Some(ParamValues::from(row)))
                 .await?;
         }
         Ok(affected)
@@ -1619,9 +1666,9 @@ impl FlightSqlService for FlightSqlServiceImpl {
                 "Flight SQL transactions are not supported",
             ));
         }
-        self.check_sql(&principal, &ticket.query)?;
-        debug!(sql = %ticket.query, "DoPut(CommandStatementUpdate)");
-        self.execute_update(&ticket.query, None).await
+        let checked = self.check_sql(&principal, &ticket.query)?;
+        debug!(sql = %checked.sql, "DoPut(CommandStatementUpdate)");
+        self.execute_update(&checked, None).await
     }
 
     async fn do_put_statement_ingest(
@@ -3036,5 +3083,270 @@ mod tests {
         }));
         assert_eq!(status.code(), tonic::Code::Unknown);
         assert!(status.message().contains("40003"));
+    }
+
+    // -----------------------------------------------------------------
+    // In-process Flight SQL wire tests (gate/plan agreement, ticket binding)
+    // -----------------------------------------------------------------
+
+    use arrow_flight::sql::client::FlightSqlServiceClient;
+    use tonic::transport::Channel;
+
+    /// A read under the PostgreSQL dialect (the `--` comment ends at `\r`,
+    /// the rest is a block comment) and a two-table UNION under Generic
+    /// (the `--` comment runs to `\n`, the block opener is commented out).
+    const READ_BYPASS: &str =
+        "SELECT a FROM allowed --x\r/*\nUNION ALL SELECT a FROM secret\n-- */";
+    /// `SELECT 1` under the PostgreSQL dialect, an INSERT under Generic.
+    const WRITE_BYPASS: &str = "--x\rSELECT 1 /*\nINSERT INTO allowed VALUES (7) --*/";
+
+    /// Grants `read` on `demo.allowed` and nothing else, to everyone.
+    struct ReadAllowedOnly;
+    impl authz::Authorizer for ReadAllowedOnly {
+        fn check(
+            &self,
+            _principal: &str,
+            action: AuthzAction,
+            target: &TableRef,
+        ) -> authz::Decision {
+            if action == AuthzAction::ReadData
+                && target.namespace == "demo"
+                && target.table == "allowed"
+            {
+                authz::Decision::Allow
+            } else {
+                authz::Decision::Deny {
+                    action,
+                    target: target.clone(),
+                }
+            }
+        }
+    }
+
+    /// A session with `demo.allowed = [1]` and `demo.secret = [42]`
+    /// (writable MemTables, column `a BIGINT`).
+    fn wire_ctx(config: datafusion::execution::context::SessionConfig) -> Arc<SessionContext> {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field};
+        use datafusion::catalog::MemTable;
+        use datafusion::common::TableReference;
+
+        let ctx = SessionContext::new_with_config(config);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        for (name, value) in [("allowed", 1i64), ("secret", 42)] {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![value]))],
+            )
+            .unwrap();
+            ctx.register_table(
+                TableReference::partial("demo", name),
+                Arc::new(MemTable::try_new(schema.clone(), vec![vec![batch]]).unwrap()),
+            )
+            .unwrap();
+        }
+        Arc::new(ctx)
+    }
+
+    async fn wire_service(
+        ctx: Arc<SessionContext>,
+        auth: Option<Arc<dyn BasicAuthVerifier>>,
+        authorizer: Option<SharedAuthorizer>,
+        read_only: bool,
+    ) -> Arc<FlightSqlServiceImpl> {
+        use iceberg::memory::MemoryCatalogBuilder;
+        use iceberg::CatalogBuilder;
+        let catalog: Arc<dyn iceberg::Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .load(
+                    "test",
+                    HashMap::from([("warehouse".to_string(), "memory://warehouse".to_string())]),
+                )
+                .await
+                .unwrap(),
+        );
+        Arc::new(FlightSqlServiceImpl {
+            ctx,
+            engine: Arc::new(OverwriteEngine::for_tests(catalog, false)),
+            auth,
+            authorizer,
+            default_namespace: DEFAULT_SCHEMA.to_string(),
+            tokens: Mutex::new(HashMap::new()),
+            prepared: Mutex::new(HashMap::new()),
+            sql_info: build_sql_info(read_only),
+            write_buffer: None,
+            read_only,
+            basic_tokens: Mutex::new(HashMap::new()),
+            ipc_compression: None,
+            throttle: Arc::new(crate::ops::AuthThrottle::default()),
+            statement_timeout: None,
+            max_result_bytes: None,
+            rpc_limiter: None,
+            plans: PlanCache::from_env(),
+            stash: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Serve `svc` on a loopback port and return a connected channel.
+    async fn serve_in_process(svc: Arc<FlightSqlServiceImpl>) -> Channel {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            tuned_flight_server()
+                .add_service(FlightServiceServer::from_arc(svc))
+                .serve_with_incoming(tcp_incoming(listener)),
+        );
+        tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap()
+    }
+
+    fn client_as(channel: &Channel, user: Option<&str>) -> FlightSqlServiceClient<Channel> {
+        let mut client = FlightSqlServiceClient::new(channel.clone());
+        if let Some(user) = user {
+            let creds = base64::engine::general_purpose::STANDARD.encode(format!("{user}:pw"));
+            client.set_header("authorization", format!("Basic {creds}"));
+        }
+        client
+    }
+
+    /// DoGet every endpoint of `info`; column 0 of every row, as text.
+    async fn fetch(
+        client: &mut FlightSqlServiceClient<Channel>,
+        info: FlightInfo,
+    ) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for endpoint in info.endpoint {
+            let ticket = endpoint.ticket.expect("endpoint ticket");
+            out.extend(fetch_ticket(client, ticket).await?);
+        }
+        Ok(out)
+    }
+
+    async fn fetch_ticket(
+        client: &mut FlightSqlServiceClient<Channel>,
+        ticket: Ticket,
+    ) -> Result<Vec<String>, String> {
+        let batches: Vec<RecordBatch> = client
+            .do_get(ticket)
+            .await
+            .map_err(|e| e.to_string())?
+            .try_collect()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(column_text(&batches))
+    }
+
+    fn column_text(batches: &[RecordBatch]) -> Vec<String> {
+        let mut out = Vec::new();
+        for batch in batches {
+            let col =
+                arrow::compute::cast(batch.column(0), &arrow::datatypes::DataType::Utf8).unwrap();
+            let col = col
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .unwrap();
+            out.extend((0..col.len()).map(|i| col.value(i).to_string()));
+        }
+        out
+    }
+
+    async fn table_values(ctx: &SessionContext, table: &str) -> Vec<String> {
+        let batches = ctx
+            .sql(&format!("SELECT a FROM demo.{table} ORDER BY a"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        column_text(&batches)
+    }
+
+    /// The gate and the planner read the same AST: a `\r`-terminated `--`
+    /// comment cannot hide a UNION from ReBAC (DoGet, prepared) nor an
+    /// INSERT from it (DoPut update, prepared update). The session uses the
+    /// served config, so the PostgreSQL session dialect and AST planning
+    /// both stand behind this.
+    #[tokio::test]
+    async fn flight_gates_and_plans_the_same_statement_under_rebac() {
+        let ctx = wire_ctx(crate::context::session_config(Some(1)).unwrap());
+        let svc = wire_service(ctx.clone(), None, Some(Arc::new(ReadAllowedOnly)), false).await;
+        let channel = serve_in_process(svc).await;
+        let mut client = client_as(&channel, None);
+
+        // Sanity: the policy is live on this endpoint.
+        assert!(client
+            .execute("SELECT a FROM secret".into(), None)
+            .await
+            .is_err());
+        assert!(client
+            .execute_update("INSERT INTO allowed VALUES (7)".into(), None)
+            .await
+            .is_err());
+
+        // Statement flow: GetFlightInfo + DoGet.
+        let info = client.execute(READ_BYPASS.into(), None).await.unwrap();
+        let rows = fetch(&mut client, info).await.unwrap();
+        assert_eq!(
+            rows,
+            vec!["1".to_string()],
+            "statement read leaked: {rows:?}"
+        );
+
+        // Prepared flow: create + GetFlightInfo + DoGet.
+        let mut prepared = client.prepare(READ_BYPASS.into(), None).await.unwrap();
+        let info = prepared.execute().await.unwrap();
+        let rows = fetch(&mut client, info).await.unwrap();
+        assert_eq!(
+            rows,
+            vec!["1".to_string()],
+            "prepared read leaked: {rows:?}"
+        );
+
+        // DoPut update, plain and prepared: whatever they answer, no write.
+        let _ = client.execute_update(WRITE_BYPASS.into(), None).await;
+        if let Ok(mut prepared) = client.prepare(WRITE_BYPASS.into(), None).await {
+            let _ = prepared.execute_update().await;
+        }
+        // And the query flow (ADBC runs everything as a query).
+        if let Ok(info) = client.execute(WRITE_BYPASS.into(), None).await {
+            let _ = fetch(&mut client, info).await;
+        }
+        assert_eq!(table_values(&ctx, "allowed").await, vec!["1".to_string()]);
+    }
+
+    /// AST planning on its own: a Generic-dialect session (no ReBAC, so
+    /// `check_namespace` never runs) behind `--read-only` still executes
+    /// only the statement the read-only gate saw.
+    #[tokio::test]
+    async fn read_only_flight_plans_the_checked_ast_under_a_generic_session() {
+        let config = datafusion::execution::context::SessionConfig::new()
+            .with_default_catalog_and_schema(CATALOG_NAME, DEFAULT_SCHEMA);
+        assert!(matches!(
+            config.options().sql_parser.dialect,
+            datafusion::common::config::Dialect::Generic
+        ));
+        let ctx = wire_ctx(config);
+        let svc = wire_service(ctx.clone(), None, None, true).await;
+        let channel = serve_in_process(svc).await;
+        let mut client = client_as(&channel, None);
+
+        assert!(client
+            .execute("INSERT INTO allowed VALUES (7)".into(), None)
+            .await
+            .is_err());
+        let info = client.execute(WRITE_BYPASS.into(), None).await.unwrap();
+        let rows = fetch(&mut client, info).await.unwrap();
+        assert_eq!(
+            rows,
+            vec!["1".to_string()],
+            "not the gated SELECT 1: {rows:?}"
+        );
+        let mut prepared = client.prepare(WRITE_BYPASS.into(), None).await.unwrap();
+        let info = prepared.execute().await.unwrap();
+        let _ = fetch(&mut client, info).await;
+        assert_eq!(table_values(&ctx, "allowed").await, vec!["1".to_string()]);
     }
 }

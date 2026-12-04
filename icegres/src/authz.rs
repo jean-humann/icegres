@@ -793,9 +793,12 @@ pub fn check_namespace(ctx: &SessionContext, default_ns: &str) -> Result<()> {
     let state = ctx.state();
     let catalog = &state.config_options().catalog;
     let parser = &state.config_options().sql_parser;
+    // PostgreSQL only: the gates parse with sqlparser's PostgreSQL dialect,
+    // so any statement DataFusion re-parses from text must be read the same
+    // way. Generic is NOT equivalent (`--` comments end at a bare `\r` only
+    // under PostgreSQL), and the served session sets PostgreSQL explicitly.
     anyhow::ensure!(parser.enable_ident_normalization
-        && matches!(parser.dialect, datafusion::common::config::Dialect::Generic
-            | datafusion::common::config::Dialect::PostgreSQL),
+        && matches!(parser.dialect, datafusion::common::config::Dialect::PostgreSQL),
         "changed SQL identifier normalization or dialect is not supported with table grants or constraints");
     anyhow::ensure!(
         catalog.default_catalog == crate::context::CATALOG_NAME
@@ -1061,6 +1064,15 @@ mod tests {
         FileAuthorizer::parse(policy).unwrap()
     }
 
+    /// The served session's parser posture (context.rs `session_config`):
+    /// PostgreSQL dialect, icegres catalog, `demo` schema.
+    fn served_config() -> datafusion::execution::context::SessionConfig {
+        let mut config = datafusion::execution::context::SessionConfig::new()
+            .with_default_catalog_and_schema("icegres", "demo");
+        config.options_mut().sql_parser.dialect = datafusion::common::config::Dialect::PostgreSQL;
+        config
+    }
+
     #[test]
     fn relation_implication() {
         assert!(Relation::Own.implies(Relation::Read));
@@ -1235,12 +1247,9 @@ mod tests {
         use arrow::datatypes::{DataType, Field, Schema};
         use datafusion::catalog::MemTable;
         use datafusion::common::TableReference;
-        use datafusion::execution::context::SessionConfig;
         use datafusion_postgres::pgwire::api::DefaultClient;
 
-        let ctx = SessionContext::new_with_config(
-            SessionConfig::new().with_default_catalog_and_schema("icegres", "demo"),
-        );
+        let ctx = SessionContext::new_with_config(served_config());
         let batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
             vec![Arc::new(Int64Array::from(vec![42]))],
@@ -1315,9 +1324,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unguarded.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
-        let mut changed = SessionConfig::new().with_default_catalog_and_schema("icegres", "demo");
+        let mut changed = served_config();
         changed.options_mut().sql_parser.enable_ident_normalization = false;
         assert!(check_namespace(&SessionContext::new_with_config(changed), "demo").is_err());
+        // Generic is not PostgreSQL: a `--` comment ends at a bare `\r` only
+        // under PostgreSQL, so text DataFusion re-parses under Generic can
+        // differ from the statement the gate parsed. Refused.
+        let mut generic = served_config();
+        generic.options_mut().sql_parser.dialect = datafusion::common::config::Dialect::Generic;
+        assert!(check_namespace(&SessionContext::new_with_config(generic), "demo").is_err());
+        assert!(check_namespace(&SessionContext::new_with_config(served_config()), "demo").is_ok());
         let allowed = parse1("EXPLAIN ANALYZE SELECT * FROM demo.allowed");
         assert!(hook
             .handle_simple_query(&allowed, &ctx, &mut client)
@@ -1468,11 +1484,8 @@ mod tests {
 
     #[tokio::test]
     async fn constrained_writes_cannot_escape_through_query_wrappers() {
-        use datafusion::execution::context::SessionConfig;
         use datafusion_postgres::pgwire::api::DefaultClient;
-        let ctx = SessionContext::new_with_config(
-            SessionConfig::new().with_default_catalog_and_schema("icegres", "demo"),
-        );
+        let ctx = SessionContext::new_with_config(served_config());
         let mut client = DefaultClient::<()>::new("127.0.0.1:5432".parse().unwrap(), false);
         let plan = ctx.sql("SELECT 1").await.unwrap().logical_plan().clone();
         let hook = ConstraintHook;

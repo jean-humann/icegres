@@ -146,7 +146,16 @@ pub fn parse_single_dml(query: &str) -> anyhow::Result<Option<(DmlStatement, &'s
         // Not parseable by sqlparser: let DataFusion produce its own error.
         return Ok(None);
     };
-    match statements.as_slice() {
+    single_dml(&statements)
+}
+
+/// [`parse_single_dml`] over statements the caller already parsed, so a
+/// caller that gated those statements (Flight's `check_sql`) routes the
+/// SAME AST it checked instead of re-reading the text.
+pub fn single_dml(
+    statements: &[Statement],
+) -> anyhow::Result<Option<(DmlStatement, &'static str)>> {
+    match statements {
         [stmt] if is_dml(stmt) => translate(stmt),
         _ => Ok(None),
     }

@@ -112,10 +112,16 @@ pub(crate) fn apply_catalog_auth(props: &mut HashMap<String, String>, opts: &Cat
 /// `datafusion.<section>.<key>=<value>` pairs that are applied on top of the
 /// tuned defaults (invalid entries fail startup loudly rather than being
 /// silently ignored).
-fn session_config(target_partitions: Option<usize>) -> Result<SessionConfig> {
+pub(crate) fn session_config(target_partitions: Option<usize>) -> Result<SessionConfig> {
     let mut config = SessionConfig::new()
         .with_information_schema(true)
         .with_default_catalog_and_schema(CATALOG_NAME, DEFAULT_SCHEMA);
+    // Every gate (read-only, ReBAC, --enforce-pk) parses with sqlparser's
+    // PostgreSQL dialect. Any text DataFusion re-parses itself must read the
+    // same way, or a dialect quirk (a `--` comment ends at a bare `\r` only
+    // under PostgreSQL) makes the gated statement and the planned one
+    // differ. DataFusion's own default is Generic.
+    config.options_mut().sql_parser.dialect = datafusion::common::config::Dialect::PostgreSQL;
     if let Some(n) = target_partitions {
         config = config.with_target_partitions(n);
     }
@@ -130,6 +136,14 @@ fn session_config(target_partitions: Option<usize>) -> Result<SessionConfig> {
                 .with_context(|| format!("ICEGRES_DF_OPTS: cannot set {pair:?}"))?;
         }
     }
+    anyhow::ensure!(
+        matches!(
+            config.options().sql_parser.dialect,
+            datafusion::common::config::Dialect::PostgreSQL
+        ),
+        "ICEGRES_DF_OPTS cannot change datafusion.sql_parser.dialect: icegres gates and \
+         plans every statement as PostgreSQL"
+    );
     Ok(config)
 }
 

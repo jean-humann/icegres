@@ -314,6 +314,23 @@ pub struct OverwriteEngine {
     txn_endpoint: OnceLock<bool>,
 }
 
+#[cfg(test)]
+impl OverwriteEngine {
+    /// An engine for in-process wire tests that never commit through it:
+    /// no `/v1/config` handshake, and a catalog URI nothing listens on.
+    pub(crate) fn for_tests(catalog: Arc<dyn Catalog>, enforce_pk: bool) -> Self {
+        OverwriteEngine {
+            catalog,
+            http: reqwest::Client::new(),
+            catalog_uri: "http://127.0.0.1:9/catalog".to_string(),
+            prefix: String::new(),
+            enforce_pk,
+            branch: "main".to_string(),
+            txn_endpoint: OnceLock::from(true),
+        }
+    }
+}
+
 impl OverwriteEngine {
     /// Build an engine over an already-connected catalog, resolving the REST
     /// path prefix from `GET /v1/config?warehouse=...` (same handshake the
