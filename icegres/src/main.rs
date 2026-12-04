@@ -53,6 +53,9 @@ mod seed;
 /// Shared low-level segment/frame machinery (factored from `tail.rs`; also
 /// compiled into the `icekeeperd` binary).
 mod segment;
+/// Session `SET` allowlist: the engine session is shared by every
+/// connection, so only per-connection or no-op settings are admitted.
+mod session_set;
 mod stmtctl;
 mod tail;
 mod tail_pg;
@@ -1701,6 +1704,9 @@ fn query_hooks(
     // Observe-only: count every wire statement (falls through, never changes
     // behavior). First so it sees all statements including denied ones.
     hooks.push(Arc::new(metrics::MetricsHook));
+    // Every connection shares one engine session: refuse any SET that would
+    // reach it before another hook can execute or classify the statement.
+    hooks.push(Arc::new(session_set::SessionSetGuard));
     if read_only {
         hooks.push(Arc::new(authz::ReadOnlyHook));
     }

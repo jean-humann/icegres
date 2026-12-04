@@ -1387,12 +1387,17 @@ impl FlightSqlServiceImpl {
 
     /// Plan the checked statement to a DataFrame — `SessionContext::sql`
     /// minus its own parse: the AST `check_sql` gated is the AST planned.
+    /// A SET/RESET, which DataFusion would apply to the context every
+    /// request shares, is refused before it executes (session_set.rs).
     async fn plan(&self, checked: &CheckedSql) -> Result<DataFrame, Status> {
         let logical = checked
             .state
             .statement_to_plan(checked.df_statement()?)
             .await
             .map_err(|e| Status::invalid_argument(format!("planning failed: {e}")))?;
+        if let Some(reason) = crate::session_set::refuses_flight_statement(&logical) {
+            return Err(Status::unimplemented(reason));
+        }
         self.ctx
             .execute_logical_plan(logical)
             .await
