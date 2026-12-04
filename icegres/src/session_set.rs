@@ -21,8 +21,9 @@
 //!   the upstream hook keeps only a string literal and silently ignores
 //!   every other form, and would hand `SET timezone` to DataFusion.
 //!   `SET LOCAL` of one of them is refused, as icegres has no
-//!   transaction-scoped settings. `statement_timeout` is left to the
-//!   upstream hook;
+//!   transaction-scoped settings. `statement_timeout`, in every form
+//!   (`SET SESSION` and `SET LOCAL` included), is left to
+//!   [`crate::stmtctl::StatementTimeoutHook`];
 //! * the settings drivers send at connect or on pool checkout that have no
 //!   engine meaning here, accepted as no-ops. Where a value would ask for a
 //!   behaviour icegres does not have (`client_encoding` other than UTF8,
@@ -60,8 +61,8 @@ const METADATA_TIMEZONE: &str = "timezone";
 /// Client settings this guard stores in the client's own metadata, under
 /// these very keys (the ones the upstream `SetShowHook` answers `SHOW` from
 /// and pgwire's result encoders read). `TimeZone` is stored too, under
-/// [`METADATA_TIMEZONE`]; `statement_timeout` is applied by the upstream
-/// hook.
+/// [`METADATA_TIMEZONE`]; `statement_timeout` is applied by
+/// [`crate::stmtctl::StatementTimeoutHook`].
 const STORED: &[&str] = &[
     "application_name",
     "bytea_output",
@@ -114,8 +115,8 @@ impl Refusal {
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     /// Harmless: let the upstream `SetShowHook` answer it (a documented
-    /// no-op setting, the one value icegres supports, or
-    /// `statement_timeout`).
+    /// no-op setting or the one value icegres supports), or let
+    /// `StatementTimeoutHook` apply `statement_timeout`.
     Pass,
     /// Store a client setting for this connection only: the metadata key
     /// and its value, `None` to drop back to the server default.
@@ -275,7 +276,8 @@ fn assignment(name: &str, values: &[Expr], local: bool) -> Verdict {
                 )
             }
         }
-        // Applied by the upstream hook, in every form it handles.
+        // Applied by `stmtctl::StatementTimeoutHook`, plain, SESSION and
+        // LOCAL alike (SET LOCAL lasts until the transaction ends).
         "statement_timeout" => Verdict::Pass,
         n => match STORED.iter().find(|key| **key == n) {
             Some(_) if local => refuse_local(n),
@@ -678,10 +680,12 @@ mod tests {
                 "{sql}"
             );
         }
-        // statement_timeout stays with the upstream hook.
+        // statement_timeout, in every form, stays with StatementTimeoutHook.
         for sql in [
             "SET statement_timeout = 5000",
             "SET statement_timeout TO '5s'",
+            "SET SESSION statement_timeout = 4321",
+            "SET LOCAL statement_timeout = 4321",
         ] {
             assert_eq!(stored(sql), Verdict::Pass, "{sql}");
         }
