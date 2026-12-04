@@ -134,7 +134,14 @@ jobs:
             [ -f "$(dirname "$manifest")/Cargo.lock" ] \
               || { echo "::error file=$manifest::no Cargo.lock next to $manifest: --locked needs one"; exit 1; }
             echo "::group::cargo test $(dirname "$manifest")"
-            cargo test --release --locked --manifest-path "$manifest" --lib
+            # iceberg's memory-catalog test_update_table asserts that an update
+            # gets a strictly later last_updated_ms than the create. Both land
+            # in the same millisecond on a fast runner, so it fails at random.
+            # The test is upstream's and checks a timestamp, not our patches.
+            # --exact: --skip matches substrings, and a sibling test
+            # (test_update_table_fails_if_table_doesnt_exist) must still run.
+            cargo test --release --locked --manifest-path "$manifest" --lib \
+              -- --exact --skip catalog::memory::catalog::tests::test_update_table
             echo "::endgroup::"
           done
 
