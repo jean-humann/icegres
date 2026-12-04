@@ -276,7 +276,8 @@ TLS/auth — deploy on a trusted/loopback network. See
 | `ICEKEEPER_REQUEST_BYTES` | `67108864` | Aggregate request allocation charge, reserved before body allocation. |
 | `ICEKEEPER_RESPONSE_BYTES` | `67108864` | Aggregate response allocation charge, reserved before WAL reads or state mutation. |
 | `ICEKEEPER_MAX_READ_BYTES` | `8388608` | Largest requested recovery range; larger ranges are rejected before reading WAL. |
-| `ICEKEEPER_IO_TIMEOUT_MS` | `30000` | Deadline for each message read, state-lock wait, and response write. Does not cancel a started fsync. |
+| `ICEKEEPER_IO_TIMEOUT_MS` | `30000` | Deadline for each message read (from its first byte), state-lock wait, and response write. Does not cancel a started fsync. |
+| `ICEKEEPER_IDLE_TIMEOUT_MS` | `900000` | How long a connection may wait between messages before the acceptor closes it. Must be at least `ICEKEEPER_IO_TIMEOUT_MS`. Peers that vanish without closing are detected sooner by TCP keepalive (30 s idle, then 3 probes 10 s apart). |
 
 These limits are positive and finite; malformed/overflowing values fail startup.
 Request admission charges eight times the wire body plus 32 times the JSON header,

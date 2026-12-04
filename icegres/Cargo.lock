@@ -2719,6 +2719,7 @@ dependencies = [
  "reqwest",
  "rustls-pemfile",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-postgres",
  "tonic",

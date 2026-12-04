@@ -963,7 +963,31 @@ pub(crate) struct ServeConfig {
     pub request_bytes: usize,
     pub response_bytes: usize,
     pub max_read_bytes: usize,
+    /// Deadline for one message once its first byte arrived, for the state
+    /// lock wait, and for the response write.
     pub io_timeout: Duration,
+    /// How long a connection may sit between messages. A proposer keeps
+    /// one connection per acceptor and goes quiet whenever its tail does,
+    /// so this is minutes, not the per-message `io_timeout`: closing a quiet
+    /// connection costs the next write a reconnect, a backoff and a
+    /// fsynced Elected handshake on every acceptor. Dead peers are found
+    /// sooner by TCP keepalive ([`TCP_KEEPALIVE`]).
+    pub idle_timeout: Duration,
+}
+
+/// Keepalive on accepted sockets: a peer that vanished without a FIN (host
+/// crash, partition) releases its connection slot within about
+/// `time + interval * retries` instead of waiting out `idle_timeout`.
+const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+fn set_tcp_keepalive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_TIME)
+        .with_interval(TCP_KEEPALIVE_INTERVAL)
+        .with_retries(TCP_KEEPALIVE_RETRIES);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
 }
 
 impl Default for ServeConfig {
@@ -975,6 +999,7 @@ impl Default for ServeConfig {
             response_bytes: 64 << 20,
             max_read_bytes: 8 << 20,
             io_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -1004,6 +1029,10 @@ impl ServeConfig {
                 "ICEKEEPER_IO_TIMEOUT_MS",
                 30_000,
             )?)?),
+            idle_timeout: Duration::from_millis(u64::try_from(setting(
+                "ICEKEEPER_IDLE_TIMEOUT_MS",
+                15 * 60 * 1000,
+            )?)?),
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1022,6 +1051,10 @@ impl ServeConfig {
             );
         }
         anyhow::ensure!(!self.io_timeout.is_zero(), "io_timeout must be positive");
+        anyhow::ensure!(
+            self.idle_timeout >= self.io_timeout,
+            "idle_timeout must be at least io_timeout"
+        );
         anyhow::ensure!(
             self.max_read_bytes > 0
                 && self.max_read_bytes <= MAX_MESSAGE_BYTES - MAX_HEADER_BYTES - 4,
@@ -1129,6 +1162,9 @@ pub(crate) async fn serve_with_config(
         let permit = connections.clone().acquire_owned().await?;
         let (stream, peer) = listener.accept().await.context("icekeeper accept failed")?;
         let _ = stream.set_nodelay(true);
+        if let Err(e) = set_tcp_keepalive(&stream) {
+            tracing::debug!(%peer, "cannot enable TCP keepalive: {e}");
+        }
         let acceptor = acceptor.clone();
         let admission = admission.clone();
         while tasks.try_join_next().is_some() {}
@@ -1213,6 +1249,19 @@ async fn handle_conn(
     admission: Arc<Admission>,
 ) -> Result<()> {
     loop {
+        // Between messages the connection is idle, not slow: wait for the
+        // first byte under `idle_timeout`, and start the per-message
+        // `io_timeout` only once a message is actually arriving. Timing the
+        // wait itself with `io_timeout` closed every proposer connection
+        // after one quiet `io_timeout`, so the first write after a pause
+        // failed on every acceptor at once.
+        let mut first = [0u8; 1];
+        match tokio::time::timeout(admission.config.idle_timeout, stream.peek(&mut first)).await {
+            Err(_) => return Ok(()),
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(e).context("acceptor connection read failed"),
+        }
         let (msg, (request, input)) = tokio::time::timeout(
             admission.config.io_timeout,
             read_message_admitted(&mut stream, |len, header| {
@@ -1313,6 +1362,10 @@ mod tests {
             },
             ServeConfig {
                 io_timeout: Duration::ZERO,
+                ..cfg.clone()
+            },
+            ServeConfig {
+                idle_timeout: cfg.io_timeout / 2,
                 ..cfg.clone()
             },
         ] {
@@ -1611,6 +1664,117 @@ mod tests {
             admission.requests.available_permits(),
             admission.config.max_requests
         );
+    }
+
+    /// A proposer connection that sits quiet for several `io_timeout`s is
+    /// still open for the next append: the per-message deadline starts at
+    /// a message's first byte, not while the connection waits for one.
+    #[tokio::test]
+    async fn quiet_connection_outlives_io_timeout_and_appends_without_reconnect() {
+        let dir = ScopedTestDir(temp_dir("idle"));
+        let state = Arc::new(tokio::sync::Mutex::new(open_dir(dir.path(), 1).unwrap()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let io_timeout = Duration::from_millis(50);
+        let server = tokio::spawn(serve_with_config(
+            listener,
+            state,
+            ServeConfig {
+                io_timeout,
+                ..ServeConfig::default()
+            },
+        ));
+        let mut conn = tokio::net::TcpStream::connect(address).await.unwrap();
+        async fn call(conn: &mut tokio::net::TcpStream, msg: Message) -> Message {
+            write_message(conn, &msg).await.unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                super::super::proto::read_message(conn),
+            )
+            .await
+            .expect("acceptor answered")
+            .expect("connection still open")
+        }
+        let resp = call(&mut conn, Message::VoteRequest { term: 1 }).await;
+        assert!(
+            matches!(resp, Message::VoteResponse { granted: true, .. }),
+            "{resp:?}"
+        );
+        let resp = call(
+            &mut conn,
+            Message::Elected {
+                term: 1,
+                start_lsn: 0,
+                term_history: th(&[(1, 0)]),
+            },
+        )
+        .await;
+        assert!(
+            matches!(resp, Message::ElectedResp { ok: true, .. }),
+            "{resp:?}"
+        );
+        let mut begin = 0;
+        for (seq, body) in [(1u64, b"before" as &[u8]), (2, b"after")] {
+            let (records, end) = records(begin, &[("demo.t", seq, body)]);
+            let resp = call(
+                &mut conn,
+                Message::Append {
+                    term: 1,
+                    begin_lsn: begin,
+                    end_lsn: end,
+                    commit_lsn: 0,
+                    horizon_lsn: 0,
+                    records,
+                },
+            )
+            .await;
+            assert!(
+                matches!(resp, Message::AppendResp { ok: true, flush_lsn, .. } if flush_lsn == end),
+                "{resp:?}"
+            );
+            begin = end;
+            // Quiet for several io_timeouts, on the same connection.
+            tokio::time::sleep(io_timeout * 6).await;
+        }
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// `idle_timeout` still reaps a connection that never sends again, and
+    /// closes it cleanly (no error: idling is not a protocol fault).
+    #[tokio::test]
+    async fn idle_timeout_closes_a_quiet_connection() {
+        let dir = ScopedTestDir(temp_dir("idle"));
+        let state = Arc::new(tokio::sync::Mutex::new(open_dir(dir.path(), 1).unwrap()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let admission = Arc::new(
+            Admission::new(ServeConfig {
+                io_timeout: Duration::from_millis(20),
+                idle_timeout: Duration::from_millis(100),
+                ..ServeConfig::default()
+            })
+            .unwrap(),
+        );
+        let task = tokio::spawn(handle_conn(server, state, admission));
+        write_message(&mut client, &Message::Greeting { tail_id: None })
+            .await
+            .unwrap();
+        let resp = super::super::proto::read_message(&mut client)
+            .await
+            .unwrap();
+        assert!(matches!(resp, Message::GreetingResp { .. }));
+        // Quiet past io_timeout but within idle_timeout: still served.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished());
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("idle connection reaped")
+            .unwrap()
+            .expect("an idle close is not an error");
     }
 
     #[tokio::test]

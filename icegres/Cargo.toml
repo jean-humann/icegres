@@ -121,6 +121,12 @@ crc32fast = "=1.5.0"
 # icegres processes can never share one --tail-dir (double-apply / cross-
 # truncate hazard). Already in the tree transitively at exactly this version.
 libc = "=0.2.186"
+# TCP keepalive on icekeeper acceptor sockets (src/quorum/acceptor.rs): a
+# connection may sit idle between messages, so a proposer that vanished
+# without a FIN must still free its slot. tokio's TcpStream has no keepalive
+# setter; socket2 is ALREADY in the tree (tokio's own dependency) at exactly
+# this version, so the pin adds no new code to the binaries.
+socket2 = "=0.6.4"
 # Durable-tail Postgres backend (src/tail_pg.rs, --tail-url). Pinned EXACTLY
 # because the wire-protocol crates it builds on — postgres-protocol 0.6.12 and
 # postgres-types 0.2.14 — are ALREADY in this graph (pgwire/arrow-pg via
