@@ -13,7 +13,9 @@
 # The runtime stage is a slim Debian with a non-root user and CA certificates
 # only — no compiler, no shell tooling beyond the base. See docs/deployment.md.
 #
-# SBOM and provenance need a BuildKit builder that keeps attestations (e.g.
+# The binaries are built with cargo-auditable, so the SBOM lists the Rust
+# crates they actually contain. SBOM and provenance need a BuildKit builder
+# that keeps attestations (e.g.
 # `docker buildx create --use`); CI does the same (.github/workflows/ci.yml):
 #   docker buildx build --sbom=true --provenance=mode=max \
 #     --output type=local,dest=out .     # writes out/sbom.spdx.json
@@ -42,6 +44,11 @@ RUN find icegres -mindepth 1 -maxdepth 1 \
 FROM ${RUST_IMAGE} AS builder
 WORKDIR /build
 
+# cargo-auditable embeds the exact dependency list in each binary (a small
+# linker section that survives strip), which the SBOM scanner reads: without
+# it the stripped binaries yield an SBOM with no Rust crates at all.
+RUN cargo install cargo-auditable --version 0.7.7 --locked
+
 # Warm the dependency layer first: stub the crate's own targets so
 # `cargo build` compiles the huge pinned dependency graph (datafusion /
 # arrow / iceberg / tonic) into a cached layer that only busts when the
@@ -53,18 +60,21 @@ RUN mkdir -p icegres/src/bin \
  && echo 'fn main() {}' > icegres/src/bin/icegresd.rs \
  && echo 'fn main() {}' > icegres/src/bin/icekeeperd.rs \
  && printf 'fn main() {}\n' > icegres/build.rs \
- && cargo build --release --locked --manifest-path icegres/Cargo.toml \
+ && cargo auditable build --release --locked --manifest-path icegres/Cargo.toml \
  && rm -rf icegres/src icegres/build.rs
 
 # Now the real sources. `.git` is copied (see .dockerignore) so build.rs can
 # stamp the commit SHA into `icegres --version`; without it the stamp is
-# "unknown" and the build still succeeds.
+# "unknown" and the build still succeeds. Only icegres/ is copied, so every
+# other tracked file is absent here: mark those skip-worktree, or build.rs's
+# `git status` would see them as deleted and stamp a clean commit "-dirty".
 COPY .git ./.git
 COPY icegres ./icegres
 # Touch so cargo rebuilds the crate (not the cached deps) with real sources.
-RUN touch icegres/src/main.rs icegres/src/bin/icegresd.rs \
+RUN git ls-files -z -- ':(exclude)icegres' | xargs -0 -r git update-index --skip-worktree \
+ && touch icegres/src/main.rs icegres/src/bin/icegresd.rs \
           icegres/src/bin/icekeeperd.rs icegres/build.rs \
- && cargo build --release --locked --manifest-path icegres/Cargo.toml \
+ && cargo auditable build --release --locked --manifest-path icegres/Cargo.toml \
  && cp icegres/target/release/icegres    /usr/local/bin/icegres \
  && cp icegres/target/release/icegresd   /usr/local/bin/icegresd \
  && cp icegres/target/release/icekeeperd /usr/local/bin/icekeeperd
