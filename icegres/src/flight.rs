@@ -4133,3 +4133,7 @@ mod tests {
         assert!(!stashed());
     }
 }
+
+#[cfg(test)]
+#[path = "flight_plan_tests.rs"]
+mod plan_reexecution_tests;

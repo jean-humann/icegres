@@ -1390,3 +1390,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "plancache_tests.rs"]
+pub(crate) mod reexecution_tests;
