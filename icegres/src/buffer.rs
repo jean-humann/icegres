@@ -160,7 +160,7 @@ use crate::keyed;
 use crate::overwrite::{
     align_batch, apply_dml_to_batches, pk_columns_of, pk_columns_of_metadata, prepare_commit,
     quote_ident, CommitOutcome, CommitUnknown, DmlKind, DmlStatement, OverwriteEngine,
-    PreparedCommit, TableOp, MAX_COMMIT_ATTEMPTS,
+    PreparedCommit, Settled, TableOp, MAX_COMMIT_ATTEMPTS,
 };
 use crate::tail::{
     drop_stale_frames, effective_watermark, parse_watermark_property, TailOp, TailOpKind, TailStore,
@@ -339,6 +339,14 @@ fn buffer_error(error: &anyhow::Error) -> PgWireError {
         dml::engine_error(error)
     }
 }
+
+/// How many times a flush reads the table history to settle a buffered
+/// commit whose outcome came back unknown, before it gives up for this
+/// tick (later ticks try again, once each).
+const SETTLE_ATTEMPTS: u32 = 3;
+
+/// The first pause between settle attempts; it doubles each time.
+const SETTLE_DELAY: Duration = Duration::from_millis(200);
 
 /// Retain committed `flushed(S)` generations at least this long before
 /// garbage collection. The age is the SECONDARY condition: a generation is
@@ -1848,8 +1856,10 @@ pub struct WriteBuffer {
     /// Serializes flushes (background cadence vs. forced fences).
     flush_lock: tokio::sync::Mutex<()>,
     /// Without a durable tail watermark, an uncertain POST must retain its
-    /// exact request and block fences until positive commit evidence appears.
-    /// Installed before POST so task cancellation follows the same rule.
+    /// exact request and block fences until the table's history settles it
+    /// (its snapshot is there, or the branch moved past its parent without
+    /// it — [`OverwriteEngine::settle_prepared`]). Installed before POST so
+    /// task cancellation follows the same rule.
     uncertain: StdMutex<HashMap<TableIdent, Arc<PreparedCommit>>>,
     /// Per-table keyed serialization (L1; see [`KeyedSerial`]).
     keyed_serial: KeyedSerial,
@@ -2793,15 +2803,12 @@ impl WriteBuffer {
             .map(|(ident, prepared)| (ident.clone(), prepared.clone()))
             .collect();
         let mut first_err: Option<anyhow::Error> = None;
+        // One settle attempt per tick: the flush cadence is the retry delay.
         for (ident, prepared) in uncertain {
-            if self.engine.prepared_commit_visible(&ident, &prepared).await {
-                self.uncertain
-                    .lock()
-                    .expect("uncertain commit lock poisoned")
-                    .remove(&ident);
-            } else {
+            let settled = self.engine.settle_prepared(&ident, &prepared).await;
+            if self.apply_settled(&ident, &prepared, settled) {
                 first_err.get_or_insert_with(|| anyhow!(CommitUnknown {
-                    message: format!("buffered commit for {ident} remains unknown; its generation is retained and will not be posted again"),
+                    message: format!("buffered commit for {ident} remains unknown; its generation is retained and will not be posted again until the table's history settles it"),
                 }));
             }
         }
@@ -3095,10 +3102,22 @@ impl WriteBuffer {
                 }
                 Err(e) => {
                     if self.tail.is_none() && e.downcast_ref::<CommitUnknown>().is_some() {
-                        // The generation remains flushed/charged and readable through
-                        // the overlay. A later fence only reconciles this request;
-                        // absence of evidence never authorizes a duplicate POST.
-                        return Err(e);
+                        // The generation remains flushed/charged and readable
+                        // through the overlay. Settle it from the table's
+                        // history, a bounded number of times: absence of the
+                        // snapshot alone never authorizes a fresh commit, but
+                        // a branch that moved past the asserted parent does.
+                        match self.settle_bounded(ident, &prepared).await {
+                            Settled::Landed => return Ok(()),
+                            Settled::Rejected => {
+                                conflicts.push(format!(
+                                    "unknown outcome settled as not committed: {e:#}"
+                                ));
+                                continue;
+                            }
+                            // Still unknown: later flush ticks keep asking.
+                            Settled::Unknown => return Err(e),
+                        }
                     }
                     self.uncertain
                         .lock()
@@ -3170,6 +3189,69 @@ impl WriteBuffer {
              {MAX_COMMIT_ATTEMPTS} times; rows stay buffered for the next tick. Conflicts: {}",
             conflicts.join(" | ")
         ))
+    }
+
+    /// Settle an unknown buffered commit with up to [`SETTLE_ATTEMPTS`]
+    /// history reads, [`SETTLE_DELAY`] apart (doubling), then apply the
+    /// verdict ([`apply_settled`](Self::apply_settled)).
+    async fn settle_bounded(&self, ident: &TableIdent, prepared: &Arc<PreparedCommit>) -> Settled {
+        let mut delay = SETTLE_DELAY;
+        let mut settled = Settled::Unknown;
+        for attempt in 1..=SETTLE_ATTEMPTS {
+            settled = self.engine.settle_prepared(ident, prepared).await;
+            if settled != Settled::Unknown || attempt == SETTLE_ATTEMPTS {
+                break;
+            }
+            tokio::time::sleep(delay).await;
+            delay *= 2;
+        }
+        self.apply_settled(ident, prepared, settled);
+        settled
+    }
+
+    /// Apply a settle verdict to a retained generation, so the table is
+    /// unblocked whichever way it went. Landed: the flushed(S) bookkeeping
+    /// with the known snapshot id is already right, only the quarantine
+    /// lifts. Rejected: the generation's rows go back to pending and the
+    /// next flush commits them afresh (the old request can never apply).
+    /// Returns whether the commit is still unknown (the table stays
+    /// quarantined).
+    fn apply_settled(
+        &self,
+        ident: &TableIdent,
+        prepared: &Arc<PreparedCommit>,
+        settled: Settled,
+    ) -> bool {
+        let snapshot_id = prepared.snapshot_id();
+        match settled {
+            Settled::Unknown => return true,
+            Settled::Landed => tracing::warn!(
+                table = %ident,
+                snapshot_id,
+                "buffered commit with an unknown outcome LANDED (its snapshot is in \
+                 the table history); the table is unblocked"
+            ),
+            Settled::Rejected => {
+                tracing::warn!(
+                    table = %ident,
+                    snapshot_id,
+                    "buffered commit with an unknown outcome did NOT land (the branch \
+                     moved past its parent without it); its rows are re-queued"
+                );
+                self.state.move_flushed_back_to_pending(ident, snapshot_id);
+            }
+        }
+        let mut uncertain = self
+            .uncertain
+            .lock()
+            .expect("uncertain commit lock poisoned");
+        if uncertain
+            .get(ident)
+            .is_some_and(|p| p.snapshot_id() == snapshot_id)
+        {
+            uncertain.remove(ident);
+        }
+        false
     }
 
     /// Drop flushed generations no scan can still need: covering metadata

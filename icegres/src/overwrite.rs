@@ -1573,22 +1573,66 @@ impl OverwriteEngine {
             .await
     }
 
-    /// Positively reconcile a retained ambiguous buffered generation. A false
-    /// result means unresolved, never rejected, so callers must not replay it.
-    pub async fn prepared_commit_visible(
+    /// Settle a buffered commit whose outcome came back unknown, from the
+    /// table's history ([`commit_evidence`]):
+    ///
+    /// - the prepared snapshot is in the table: it LANDED;
+    /// - the branch moved past the commit's asserted parent and the chain
+    ///   back to that parent does not contain it: the commit can never pass
+    ///   its `assert-ref-snapshot-id` again, so it was REJECTED and the
+    ///   rows may be committed afresh;
+    /// - the branch still points at the parent: the commit has not landed
+    ///   yet. Re-post the IDENTICAL request. Both copies assert the same
+    ///   parent, so at most one of them can ever apply (the other gets 409)
+    ///   and a still-delayed original can no longer double-apply.
+    ///
+    /// Anything else (catalog unreachable, table replaced, history broken
+    /// by snapshot expiry) stays [`Settled::Unknown`]: the caller keeps the
+    /// generation and asks again later.
+    pub async fn settle_prepared(&self, ident: &TableIdent, prepared: &PreparedCommit) -> Settled {
+        if prepared.request.identifier.as_ref() != Some(ident) {
+            return Settled::Unknown;
+        }
+        match self.commit_evidence_now(ident, &prepared.request).await {
+            Some(CommitEvidence::Landed) => return Settled::Landed,
+            Some(CommitEvidence::Rejected) => return Settled::Rejected,
+            Some(CommitEvidence::NotYet) => {}
+            Some(CommitEvidence::Unknown) | None => return Settled::Unknown,
+        }
+        match self.post_prepared(ident, prepared).await {
+            Ok(CommitOutcome::Committed) => Settled::Landed,
+            // The branch moved between the read and the re-post: ask the
+            // history again (it now names the winner).
+            Ok(CommitOutcome::Conflict(_)) => {
+                match self.commit_evidence_now(ident, &prepared.request).await {
+                    Some(CommitEvidence::Landed) => Settled::Landed,
+                    Some(CommitEvidence::Rejected) => Settled::Rejected,
+                    _ => Settled::Unknown,
+                }
+            }
+            Err(error) => {
+                tracing::warn!(table = %ident, "re-posting an unsettled buffered commit failed: {error:#}");
+                Settled::Unknown
+            }
+        }
+    }
+
+    async fn commit_evidence_now(
         &self,
         ident: &TableIdent,
-        prepared: &PreparedCommit,
-    ) -> bool {
-        if prepared.request.identifier.as_ref() != Some(ident) {
-            return false;
+        request: &CommitTableRequest,
+    ) -> Option<CommitEvidence> {
+        match tokio::time::timeout(RECONCILE_TIMEOUT, self.catalog.load_table(ident)).await {
+            Ok(Ok(table)) => Some(commit_evidence(request, table.metadata())),
+            _ => None,
         }
-        self.reconcile_commits(&[&prepared.request]).await
     }
 
     /// Only retained evidence of this exact AddSnapshot proves success. A
-    /// missing snapshot may have expired or been rolled back, so it never
-    /// proves rejection. Metadata-only requests remain unknown on response loss.
+    /// missing snapshot may have expired or been rolled back, so on its own
+    /// it never proves rejection: [`settle_prepared`](Self::settle_prepared)
+    /// also walks the branch's parent chain before it calls a commit
+    /// rejected. Metadata-only requests remain unknown on response loss.
     async fn reconcile_commits(&self, requests: &[&CommitTableRequest]) -> bool {
         let reconciliation = async {
             for request in requests {
@@ -1814,6 +1858,99 @@ fn request_snapshot_visible(request: &CommitTableRequest, table: &Table) -> bool
             .snapshot_by_id(expected.snapshot_id())
             .is_some_and(|actual| actual.as_ref() == expected)
     })
+}
+
+/// How a buffered commit with an unknown outcome was settled
+/// ([`OverwriteEngine::settle_prepared`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// The prepared snapshot is in the table.
+    Landed,
+    /// The commit can never apply: re-commit its rows.
+    Rejected,
+    /// No proof either way yet: keep the generation and ask again later.
+    Unknown,
+}
+
+/// What one metadata load says about a prepared single-snapshot commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitEvidence {
+    Landed,
+    Rejected,
+    NotYet,
+    Unknown,
+}
+
+/// Read a prepared commit's fate from table metadata. Landed: every
+/// snapshot it adds is in the snapshot list or the snapshot log. Rejected:
+/// the target branch no longer points at the parent the commit asserts,
+/// and walking the branch's parent chain reaches that parent without
+/// meeting the commit's snapshot (a landed commit would sit on that chain:
+/// it was a child of the parent, and every later commit descends from
+/// it). NotYet: the branch still points at the parent. Unknown: another
+/// table under the same name, a request without a branch assertion, or a
+/// chain broken by expired snapshots.
+fn commit_evidence(
+    request: &CommitTableRequest,
+    metadata: &iceberg::spec::TableMetadata,
+) -> CommitEvidence {
+    if !request.requirements.iter().any(|requirement| {
+        matches!(requirement,
+        TableRequirement::UuidMatch { uuid } if *uuid == metadata.uuid())
+    }) {
+        return CommitEvidence::Unknown;
+    }
+    let added: HashSet<i64> = request
+        .updates
+        .iter()
+        .filter_map(|update| match update {
+            TableUpdate::AddSnapshot { snapshot } => Some(snapshot.snapshot_id()),
+            _ => None,
+        })
+        .collect();
+    if added.is_empty() {
+        return CommitEvidence::Unknown;
+    }
+    let known = |id: i64| {
+        metadata.snapshot_by_id(id).is_some()
+            || metadata.history().iter().any(|log| log.snapshot_id == id)
+    };
+    if added.iter().all(|id| known(*id)) {
+        return CommitEvidence::Landed;
+    }
+    let Some((branch, parent)) = request.requirements.iter().find_map(|r| match r {
+        TableRequirement::RefSnapshotIdMatch { r#ref, snapshot_id } => {
+            Some((r#ref.as_str(), *snapshot_id))
+        }
+        _ => None,
+    }) else {
+        return CommitEvidence::Unknown;
+    };
+    let head = metadata.snapshot_for_ref(branch).map(|s| s.snapshot_id());
+    if head == parent {
+        return CommitEvidence::NotYet;
+    }
+    // Walk from the head towards the asserted parent. Bounded by the
+    // snapshot count, so a malformed (cyclic) chain cannot spin.
+    let mut current = head;
+    for _ in 0..=metadata.snapshots().len() {
+        if current == parent {
+            return CommitEvidence::Rejected;
+        }
+        let Some(id) = current else {
+            // Reached the root without meeting the parent: the branch was
+            // reset elsewhere. No proof either way.
+            return CommitEvidence::Unknown;
+        };
+        if added.contains(&id) {
+            return CommitEvidence::Landed;
+        }
+        let Some(snapshot) = metadata.snapshot_by_id(id) else {
+            return CommitEvidence::Unknown;
+        };
+        current = snapshot.parent_snapshot_id();
+    }
+    CommitEvidence::Unknown
 }
 
 /// The table and schema identity retained with planned or buffered writes.
