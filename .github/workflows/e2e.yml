@@ -75,7 +75,9 @@ jobs:
         run: bash icegres/tests/e2e.sh
       - name: Collect the stack logs
         if: failure()
-        run: docker compose -f infra/compose.yaml logs --no-color > icegres/.e2e/stack.log 2>&1 || true
+        run: |
+          mkdir -p icegres/.e2e
+          docker compose -f infra/compose.yaml logs --no-color > icegres/.e2e/stack.log 2>&1 || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
