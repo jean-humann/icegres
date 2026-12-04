@@ -62,7 +62,7 @@ use tokio::sync::{watch, Notify};
 
 use super::proto::{
     decode_records, highest_common_term, CallTimedOut, Conn, Message, Record, TermHistory, TermLsn,
-    MAX_MESSAGE_BYTES, RECORD_FRAME, RECORD_WATERMARK, WRONG_CLUSTER_MARK,
+    ACCEPTOR_REFUSED_MARK, MAX_MESSAGE_BYTES, RECORD_FRAME, RECORD_WATERMARK, WRONG_CLUSTER_MARK,
 };
 
 /// Static membership: exactly 3 acceptors, quorum 2.
@@ -212,6 +212,9 @@ struct Election {
     term: u64,
     term_start_lsn: u64,
     history: TermHistory,
+    /// Whether `history` was bounded (every voter supports it). An
+    /// acceptor built before bounding may fail to adopt such a history.
+    bounded: bool,
 }
 
 /// Why the supervisor should attempt an internal re-election (FIX C5).
@@ -406,27 +409,32 @@ pub(crate) fn check_record_frame_len(frame_len: usize) -> Result<()> {
 /// Where to start streaming to one acceptor: the proposer-side mirror of
 /// `find_highest_common_point` (walproposer.c SendProposerElected,
 /// :1446-1526). `base` = the first byte the proposer retains — a fresh
-/// acceptor (empty history, empty log) joins there. Histories are matched
-/// by term, so bounded histories compare (see `TermHistory::bounded`).
+/// acceptor (empty log) joins there. Histories are matched by term, so
+/// bounded histories compare (see `TermHistory::bounded`).
+///
+/// `None` = REFUSE: the acceptor holds records but shares no term with
+/// `prop_th`, so no history here names where its log diverged (a bounded
+/// history may have pruned that term). Streaming from any position could
+/// keep a divergent prefix, so the caller treats the acceptor as behind
+/// (re-seeded by an operator); the acceptor refuses the same election
+/// (`handle_elected`). Fencing therefore holds whatever floor the
+/// histories were bounded at.
 pub(crate) fn compute_start(
     prop_th: &TermHistory,
     sk_th: &TermHistory,
     sk_flush: u64,
     prop_term: u64,
     base: u64,
-) -> Result<u64> {
+) -> Result<Option<u64>> {
     Ok(match highest_common_term(prop_th, sk_th)? {
-        None if sk_th.0.is_empty() && sk_flush == 0 => base,
-        None => prop_th
-            .0
-            .first()
-            .map(|e| e.lsn)
-            .ok_or_else(|| anyhow!("proposer term history is empty"))?,
-        Some((i, _)) if prop_th.0[i].term == prop_term => sk_flush,
+        // An empty log has nothing to diverge, whatever terms it adopted.
+        None if sk_flush == 0 => Some(base),
+        None => None,
+        Some((i, _)) if prop_th.0[i].term == prop_term => Some(sk_flush),
         Some((i, j)) => {
             let prop_end = prop_th.0[i + 1].lsn;
             let sk_end = sk_th.0.get(j + 1).map_or(sk_flush, |e| e.lsn);
-            prop_end.min(sk_end)
+            Some(prop_end.min(sk_end))
         }
     })
 }
@@ -447,14 +455,17 @@ pub(crate) fn quorum_horizon(horizons: &[u64]) -> u64 {
 
 /// The term history a newly elected `term` sends: `prev` (the donor's
 /// view, or ours on a re-election) plus `(term, term_start)`, bounded at
-/// `floor`. The caller guarantees `floor` is a quorum-held horizon at or
-/// below its own retained base; it is also capped at `term_start` so the
-/// new term's own entry is never the one labelling the floor alone.
+/// `floor`. The caller passes a quorum-held horizon at or below its own
+/// retained base; it is also capped at `term_start` so the new term's own
+/// entry is never the one labelling the floor alone. `floor = None` keeps
+/// the legacy shape (nothing collapsed or pruned): the election has a
+/// voter built before bounded histories, which matches histories by
+/// position (see `Message::VoteResponse::bounded_history`).
 pub(crate) fn next_history(
     prev: &TermHistory,
     term: u64,
     term_start: u64,
-    floor: u64,
+    floor: Option<u64>,
 ) -> Result<TermHistory> {
     if let Some(last) = prev.0.last() {
         if last.term >= term {
@@ -469,7 +480,32 @@ pub(crate) fn next_history(
         term,
         lsn: term_start,
     });
-    Ok(history.bounded(floor.min(term_start)))
+    Ok(match floor {
+        Some(floor) => history.bounded(floor.min(term_start)),
+        None => history,
+    })
+}
+
+/// The floor an election bounds its history at: `Some(quorum floor)` when
+/// every granted voter stores bounded histories, `None` (legacy shape)
+/// otherwise. Logs the voters that hold bounding back.
+fn election_floor(voters: &[(&str, bool, u64)], cap: u64) -> Option<u64> {
+    let legacy: Vec<&str> = voters
+        .iter()
+        .filter(|(_, bounded, _)| !bounded)
+        .map(|(addr, _, _)| *addr)
+        .collect();
+    if !legacy.is_empty() {
+        tracing::warn!(
+            acceptors = ?legacy,
+            "acceptors run a build without bounded term histories; this election \
+             sends the full history. Upgrade every acceptor before the compute \
+             nodes so the history stays bounded"
+        );
+        return None;
+    }
+    let horizons: Vec<u64> = voters.iter().map(|(_, _, h)| *h).collect();
+    Some(quorum_horizon(&horizons).min(cap))
 }
 
 /// Whether two histories describe the same log up to the same flush
@@ -663,6 +699,7 @@ impl Quorum {
             last_log_term: u64,
             history: TermHistory,
             horizon: u64,
+            bounded: bool,
         }
         let mut votes: Vec<Option<Vote>> = (0..QUORUM_SIZE).map(|_| None).collect();
         for (i, conn) in conns.iter_mut().enumerate() {
@@ -679,6 +716,7 @@ impl Quorum {
                     term_history,
                     horizon_lsn,
                     commit_lsn: _,
+                    bounded_history,
                 }) => {
                     if resp_term > term {
                         bail!(
@@ -699,6 +737,7 @@ impl Quorum {
                         last_log_term,
                         history: term_history,
                         horizon: horizon_lsn,
+                        bounded: bounded_history,
                     });
                 }
                 Ok(other) => bail!("unexpected vote response {other:?}"),
@@ -795,13 +834,18 @@ impl Quorum {
         // horizon a quorum of the voters holds (never above our base
         // `truncate_lsn`, the max of the same horizons). Without the bound
         // the history grows by one entry per election until it no longer
-        // fits a message header and no proposer can be elected again.
-        let floor = quorum_horizon(
+        // fits a message header and no proposer can be elected again. Only
+        // when every voter can match a bounded history (rolling upgrade).
+        let floor = election_floor(
             &votes
                 .iter()
-                .flatten()
-                .map(|v| v.horizon)
+                .enumerate()
+                .filter_map(|(i, v)| {
+                    v.as_ref()
+                        .map(|v| (cfg.addrs[i].as_str(), v.bounded, v.horizon))
+                })
                 .collect::<Vec<_>>(),
+            truncate_lsn,
         );
         let history = next_history(
             &votes[donor].as_ref().expect("donor voted").history,
@@ -847,6 +891,7 @@ impl Quorum {
                 term,
                 term_start_lsn,
                 history,
+                bounded: floor.is_some(),
             }),
             term_tx: watch::Sender::new(term),
             log: StdMutex::new(LogBuf {
@@ -873,18 +918,19 @@ impl Quorum {
                 continue;
             };
             let start = compute_start(&el.history, &vote.history, vote.flush, term, truncate_lsn)?;
-            if start < truncate_lsn {
+            let Some(start) = start.filter(|s| *s >= truncate_lsn) else {
                 tracing::warn!(
                     acceptor = %shared.peers[i].addr,
-                    start,
+                    ?start,
                     base = truncate_lsn,
-                    "acceptor needs records below the recovered base; dropping it from \
-                     catch-up until the next election"
+                    "acceptor needs records below the recovered base, or shares no term \
+                     with the elected history (re-seed it); dropping it from catch-up \
+                     until the next election"
                 );
                 shared.peers[i].failed.store(true, Ordering::SeqCst);
                 initial.push(None);
                 continue;
-            }
+            };
             match c
                 .call_timeout(
                     &Message::Elected {
@@ -1150,8 +1196,13 @@ enum HsError {
     /// A higher term exists — this proposer is fenced (a re-election
     /// candidate, not an immediate poison — FIX C5).
     Fenced(u64),
-    /// The acceptor needs records below our retained base.
+    /// The acceptor needs records below our retained base, or holds
+    /// records but shares no term with our history (see `compute_start`).
     Behind,
+    /// The acceptor runs a build without bounded term histories and
+    /// refused the bounded history of this election (it matches histories
+    /// by position) — out until it is upgraded.
+    Legacy(anyhow::Error),
     /// The acceptor belongs to a DIFFERENT tail (replaced/misconfigured
     /// acceptor) — permanent for this proposer run (FIX I5).
     WrongCluster(anyhow::Error),
@@ -1200,25 +1251,26 @@ async fn handshake(shared: &Shared, addr: &str) -> Result<(Conn, u64, u64), HsEr
         )
         .await
         .map_err(fail)?;
-    let (flush, history) = match vote {
+    let (flush, history, peer_bounded) = match vote {
         Message::VoteResponse {
             term,
             flush_lsn,
             term_history,
+            bounded_history,
             ..
         } => {
             if term > el.term {
                 return Err(HsError::Fenced(term));
             }
-            (flush_lsn, term_history)
+            (flush_lsn, term_history, bounded_history)
         }
         other => return Err(fail(anyhow!("unexpected vote response {other:?}"))),
     };
     let base = shared.log.lock().expect("log lock").base;
     let start = compute_start(&el.history, &history, flush, el.term, base).map_err(fail)?;
-    if start < base {
+    let Some(start) = start.filter(|s| *s >= base) else {
         return Err(HsError::Behind);
-    }
+    };
     match c
         .call_timeout(
             &Message::Elected {
@@ -1229,11 +1281,18 @@ async fn handshake(shared: &Shared, addr: &str) -> Result<(Conn, u64, u64), HsEr
             shared.cfg.call_timeout,
         )
         .await
-        .map_err(fail)?
     {
-        Message::ElectedResp { ok: true, .. } => Ok((c, start, el.term)),
-        Message::ElectedResp { term, ok: false } => Err(HsError::Fenced(term)),
-        other => Err(fail(anyhow!("unexpected elected response {other:?}"))),
+        Ok(Message::ElectedResp { ok: true, .. }) => Ok((c, start, el.term)),
+        Ok(Message::ElectedResp { term, ok: false }) => Err(HsError::Fenced(term)),
+        Ok(other) => Err(fail(anyhow!("unexpected elected response {other:?}"))),
+        // A refusal (not a timeout or a dropped connection) from an
+        // acceptor that matches histories by position.
+        Err(e)
+            if el.bounded && !peer_bounded && format!("{e:#}").contains(ACCEPTOR_REFUSED_MARK) =>
+        {
+            Err(HsError::Legacy(e))
+        }
+        Err(e) => Err(fail(e)),
     }
 }
 
@@ -1318,6 +1377,17 @@ async fn run_peer(shared: Arc<Shared>, idx: usize, mut initial: Option<(Conn, u6
                             acceptor = %shared.peers[idx].addr,
                             "acceptor missed the election and lags below the retained \
                              base; dropping it from catch-up until the next election"
+                        );
+                        shared.peers[idx].failed.store(true, Ordering::SeqCst);
+                        continue;
+                    }
+                    Err(HsError::Legacy(e)) => {
+                        tracing::error!(
+                            acceptor = %shared.peers[idx].addr,
+                            "acceptor runs a build without bounded term histories and \
+                             cannot adopt this election's history; upgrade it (acceptors \
+                             first, then compute nodes). Dropping it until the next \
+                             election: {e:#}"
                         );
                         shared.peers[idx].failed.store(true, Ordering::SeqCst);
                         continue;
@@ -1541,6 +1611,7 @@ async fn reelect(shared: &Shared) -> Result<u64, ReelectError> {
         flush: u64,
         history: TermHistory,
         horizon: u64,
+        bounded: bool,
     }
     let mut votes: Vec<Option<(usize, u64, u64)>> = Vec::new();
     let mut details: Vec<Option<Vote>> = (0..QUORUM_SIZE).map(|_| None).collect();
@@ -1557,6 +1628,7 @@ async fn reelect(shared: &Shared) -> Result<u64, ReelectError> {
                 last_log_term,
                 term_history,
                 horizon_lsn,
+                bounded_history,
                 ..
             }) => {
                 if resp_term > term || !granted {
@@ -1569,6 +1641,7 @@ async fn reelect(shared: &Shared) -> Result<u64, ReelectError> {
                     flush: flush_lsn,
                     history: term_history,
                     horizon: horizon_lsn,
+                    bounded: bounded_history,
                 });
             }
             Ok(other) => {
@@ -1619,15 +1692,19 @@ async fn reelect(shared: &Shared) -> Result<u64, ReelectError> {
     // ack must not witness a new-term commit).
     // Bounded like in `open`: the floor is the horizon a quorum of these
     // voters holds, capped by our own retained base so that every entry
-    // pruned lies below the base we stream from.
-    let floor = quorum_horizon(
+    // pruned lies below the base we stream from; legacy shape if a voter
+    // cannot match a bounded history.
+    let floor = election_floor(
         &details
             .iter()
-            .flatten()
-            .map(|v| v.horizon)
+            .enumerate()
+            .filter_map(|(i, v)| {
+                v.as_ref()
+                    .map(|v| (shared.cfg.addrs[i].as_str(), v.bounded, v.horizon))
+            })
             .collect::<Vec<_>>(),
-    )
-    .min(base);
+        base,
+    );
     let history =
         next_history(&old.history, term, donor.flush, floor).map_err(ReelectError::Failed)?;
     {
@@ -1652,6 +1729,7 @@ async fn reelect(shared: &Shared) -> Result<u64, ReelectError> {
             term,
             term_start_lsn: donor.flush,
             history,
+            bounded: floor.is_some(),
         };
     }
     shared.term_tx.send_replace(term);
@@ -1712,25 +1790,34 @@ mod tests {
                                                     // Identical prefix ending inside the donor's flush: divergence at
                                                     // min(prop's next start, sk flush).
         let sk = th(&[(1, 0), (2, 10)]);
-        assert_eq!(compute_start(&prop, &sk, 35, 5, 0).unwrap(), 35);
-        assert_eq!(compute_start(&prop, &sk, 60, 5, 0).unwrap(), 40);
+        assert_eq!(compute_start(&prop, &sk, 35, 5, 0).unwrap(), Some(35));
+        assert_eq!(compute_start(&prop, &sk, 60, 5, 0).unwrap(), Some(40));
         // sk diverged into its own term 3 at 30: common term 2 ends at 30.
         let sk = th(&[(1, 0), (2, 10), (3, 30)]);
-        assert_eq!(compute_start(&prop, &sk, 50, 5, 0).unwrap(), 30);
-        // No common term at all: stream from the history start.
+        assert_eq!(compute_start(&prop, &sk, 50, 5, 0).unwrap(), Some(30));
+        // No common term and records held: refused (no history here names
+        // where that log diverged), whatever the base.
         let sk = th(&[(9, 0)]);
-        assert_eq!(compute_start(&prop, &sk, 50, 5, 0).unwrap(), 0);
-        // Fresh acceptor joins at the retained base.
+        assert_eq!(compute_start(&prop, &sk, 50, 5, 0).unwrap(), None);
+        let sk = th(&[(3, 0)]);
+        assert_eq!(
+            compute_start(&th(&[(4, 20), (5, 40)]), &sk, 50, 5, 0).unwrap(),
+            None
+        );
+        // Fresh acceptor joins at the retained base, and so does an empty
+        // log whose history names terms the proposer pruned.
         let sk = th(&[]);
-        assert_eq!(compute_start(&prop, &sk, 0, 5, 123).unwrap(), 123);
+        assert_eq!(compute_start(&prop, &sk, 0, 5, 123).unwrap(), Some(123));
+        let sk = th(&[(0, 0)]);
+        assert_eq!(compute_start(&prop, &sk, 0, 5, 123).unwrap(), Some(123));
         // Acceptor already in the new term (reconnect): resume at its flush.
         let sk = th(&[(1, 0), (2, 10), (5, 40)]);
-        assert_eq!(compute_start(&prop, &sk, 77, 5, 0).unwrap(), 77);
+        assert_eq!(compute_start(&prop, &sk, 77, 5, 0).unwrap(), Some(77));
         // A bounded acceptor history matches by term, not by position.
         let sk = th(&[(2, 10), (3, 30)]);
-        assert_eq!(compute_start(&prop, &sk, 50, 5, 0).unwrap(), 30);
+        assert_eq!(compute_start(&prop, &sk, 50, 5, 0).unwrap(), Some(30));
         let sk = th(&[(5, 40)]);
-        assert_eq!(compute_start(&prop, &sk, 77, 5, 0).unwrap(), 77);
+        assert_eq!(compute_start(&prop, &sk, 77, 5, 0).unwrap(), Some(77));
     }
 
     #[test]
@@ -1746,21 +1833,53 @@ mod tests {
     fn next_history_bounds_and_refuses_stale_terms() {
         let donor = th(&[(1, 0), (2, 10), (3, 10), (4, 30)]);
         assert_eq!(
-            next_history(&donor, 5, 50, 0).unwrap(),
+            next_history(&donor, 5, 50, Some(0)).unwrap(),
             th(&[(1, 0), (3, 10), (4, 30), (5, 50)])
         );
         assert_eq!(
-            next_history(&donor, 5, 50, 40).unwrap(),
+            next_history(&donor, 5, 50, Some(40)).unwrap(),
             th(&[(4, 30), (5, 50)])
         );
         // The floor never passes the new term's start, and a term that
         // wrote nothing (4) gives way to the new one.
         assert_eq!(
-            next_history(&donor, 5, 30, 99).unwrap(),
+            next_history(&donor, 5, 30, Some(99)).unwrap(),
             th(&[(3, 10), (5, 30)])
         );
-        assert!(next_history(&donor, 4, 50, 0).is_err());
-        assert_eq!(next_history(&th(&[]), 1, 0, 0).unwrap(), th(&[(1, 0)]));
+        assert!(next_history(&donor, 4, 50, Some(0)).is_err());
+        assert!(next_history(&donor, 4, 50, None).is_err());
+        assert_eq!(
+            next_history(&th(&[]), 1, 0, Some(0)).unwrap(),
+            th(&[(1, 0)])
+        );
+        // Legacy shape (a voter matches by position): nothing collapsed
+        // or pruned, whatever the horizons.
+        assert_eq!(
+            next_history(&donor, 5, 30, None).unwrap(),
+            th(&[(1, 0), (2, 10), (3, 10), (4, 30), (5, 30)])
+        );
+    }
+
+    // Bounding needs every granted voter to support it; the floor is the
+    // quorum horizon capped by the base.
+    #[test]
+    fn election_floor_needs_every_voter_bounded() {
+        assert_eq!(
+            election_floor(&[("a", true, 90), ("b", true, 40), ("c", true, 10)], 99),
+            Some(40)
+        );
+        assert_eq!(
+            election_floor(&[("a", true, 90), ("b", true, 40)], 30),
+            Some(30)
+        );
+        assert_eq!(
+            election_floor(&[("a", true, 90), ("b", false, 40)], 99),
+            None
+        );
+        assert_eq!(
+            election_floor(&[("a", false, 90), ("b", false, 40)], 99),
+            None
+        );
     }
 
     #[test]

@@ -56,12 +56,6 @@ use crate::segment::{lock_dir_exclusive, scan_frame_bytes, sync_dir, write_atomi
 /// Control-file format version (refuse anything else loudly).
 const CONTROL_FORMAT: u64 = 1;
 
-/// A stored term history above this share of the message header is bounded
-/// at load (it predates proposer-side bounding). A quarter of the header
-/// leaves room for the rest of a vote response and is far above any
-/// history a bounding proposer produces.
-const LEGACY_HISTORY_HEADER_BUDGET: usize = MAX_HEADER_BYTES / 4;
-
 /// Rotate the active segment once it reaches this many bytes, so horizon
 /// advances can delete whole covered files.
 const SEGMENT_ROTATE_BYTES: u64 = 16 << 20;
@@ -191,6 +185,56 @@ pub(crate) struct Acceptor<C: ControlStore, W: WalStore> {
     wedged: Option<String>,
     /// Held for the process lifetime when the acceptor owns a data dir.
     _lock: Option<File>,
+    /// Test-only: behave like an acceptor built before bounded histories
+    /// (no `bounded_history` in the vote, positional matching on Elected),
+    /// so the mixed-version paths run against the real proposer.
+    #[cfg(test)]
+    pub(crate) legacy: bool,
+}
+
+/// Bound the stored history at this acceptor's own committed horizon (its
+/// horizon, commit and flush positions, whichever is lowest) and return
+/// that floor. Everything below it agrees with the committed log.
+pub(crate) fn bound_at_own_horizon(state: &mut PersistentState, wal_flush: u64) -> u64 {
+    let floor = state.horizon_lsn.min(state.commit_lsn).min(wal_flush);
+    state.term_history = state.term_history.bounded(floor);
+    floor
+}
+
+/// Bound a stored term history that can no longer vote (it predates
+/// proposer-side bounding and no longer fits a vote response header).
+/// The floor is this acceptor's own committed horizon, which no quorum is
+/// known to hold: a later election may then find no common term with this
+/// acceptor or with the histories it hands on, and both sides refuse that
+/// (see `TermHistory::bounded`) — so the heal costs at most a re-seed of
+/// some lagging acceptor, never a divergent log. A history that fits is
+/// left untouched, whatever its size.
+pub(crate) fn heal_stored_history(state: &mut PersistentState, wal_flush: u64) {
+    if state.term_history.fits_message_header() {
+        return;
+    }
+    let before = state.term_history.0.len();
+    let floor = bound_at_own_horizon(state, wal_flush);
+    if state.term_history.fits_message_header() {
+        tracing::warn!(
+            before,
+            after = state.term_history.0.len(),
+            floor,
+            "bounded a stored term history too large to vote with (written before \
+             proposers bounded histories)"
+        );
+    } else {
+        tracing::error!(
+            before,
+            after = state.term_history.0.len(),
+            floor,
+            header_bytes = state.term_history.header_bytes(),
+            "the stored term history is still too large to vote with after bounding it \
+             at this acceptor's committed horizon; this acceptor will refuse every vote. \
+             Re-seed it: stop it, move its data dir aside and start it empty — it \
+             rejoins from the quorum"
+        );
+    }
 }
 
 impl<C: ControlStore, W: WalStore> Acceptor<C, W> {
@@ -199,30 +243,15 @@ impl<C: ControlStore, W: WalStore> Acceptor<C, W> {
         // Never claim committed what we do not hold: the flush position is
         // recomputed at boot and a torn tail may have been truncated.
         state.commit_lsn = state.commit_lsn.min(wal.flush_lsn());
-        // A history stored before proposers bounded it can exceed the
-        // message header, and then this acceptor can never vote again.
-        // Bound it here, at a floor below this acceptor's own committed
-        // horizon: positions below it agree with the committed log, so the
-        // divergence point a proposer computes is never above the true one
-        // (see `TermHistory::bounded`). Only an oversized history is
-        // touched; every history a proposer sends is already bounded.
-        if state.term_history.header_bytes() > LEGACY_HISTORY_HEADER_BUDGET {
-            let floor = state.horizon_lsn.min(state.commit_lsn).min(wal.flush_lsn());
-            let before = state.term_history.0.len();
-            state.term_history = state.term_history.bounded(floor);
-            tracing::warn!(
-                before,
-                after = state.term_history.0.len(),
-                floor,
-                "bounded an oversized stored term history"
-            );
-        }
+        heal_stored_history(&mut state, wal.flush_lsn());
         Acceptor {
             state,
             ctrl,
             wal,
             wedged: None,
             _lock: None,
+            #[cfg(test)]
+            legacy: false,
         }
     }
 
@@ -334,7 +363,18 @@ impl<C: ControlStore, W: WalStore> Acceptor<C, W> {
             // the donor's retained range and open() fails forever.
             horizon_lsn: self.state.horizon_lsn.max(self.wal.retained_start()),
             commit_lsn: self.state.commit_lsn,
+            bounded_history: !self.is_legacy(),
         })
+    }
+
+    #[cfg(test)]
+    fn is_legacy(&self) -> bool {
+        self.legacy
+    }
+
+    #[cfg(not(test))]
+    fn is_legacy(&self) -> bool {
+        false
     }
 
     /// Adopt the elected proposer: truncate our divergent suffix, adopt its
@@ -359,19 +399,29 @@ impl<C: ControlStore, W: WalStore> Acceptor<C, W> {
         }
         let flush = self.wal.flush_lsn();
         let sk_th = self.state.term_history.up_to(flush);
+        #[cfg(test)]
+        if self.legacy {
+            return self.handle_elected_legacy(start_lsn, term_history, &sk_th);
+        }
         let lcp = find_highest_common_point(&term_history, &sk_th, flush)?;
         let expected = match lcp {
             Some(t) => t.lsn,
-            None if sk_th.0.is_empty() && self.wal.is_empty() => {
-                // Fresh acceptor joining a cluster with history: adopt the
-                // proposer's start as our local log start.
-                start_lsn
-            }
-            None => term_history
-                .0
-                .first()
-                .map(|e| e.lsn)
-                .ok_or_else(|| anyhow!("elected message carries an empty term history"))?,
+            // An empty log has nothing to diverge, whatever terms its
+            // history names: adopt the proposer's start (a fresh acceptor
+            // takes it as its local log start).
+            None if flush == 0 => start_lsn,
+            // Records held, and no term in common: the elected history was
+            // bounded past every term this log shares with it, so nothing
+            // here names where the log diverged — it may hold records the
+            // elected log does not. Adopting any start would keep them.
+            None => bail!(
+                "no term in common with the elected term {term}'s history (it starts at \
+                 term {:?}, this log ends in term {} at {flush}): this acceptor's \
+                 divergence point is unknown, so it refuses to join; re-seed it (stop it, \
+                 move its data dir aside, start it empty)",
+                term_history.0.first().map(|e| e.term),
+                sk_th.last_log_term(flush),
+            ),
         };
         if expected != start_lsn {
             // Transient race (our flush moved between the vote and this
@@ -388,6 +438,10 @@ impl<C: ControlStore, W: WalStore> Acceptor<C, W> {
                 self.state.commit_lsn
             );
         }
+        self.adopt(start_lsn, term_history)
+    }
+
+    fn adopt(&mut self, start_lsn: u64, term_history: TermHistory) -> Result<Message> {
         self.wal.truncate_from(start_lsn)?;
         let mut next = self.state.clone();
         next.term_history = term_history;
@@ -397,6 +451,42 @@ impl<C: ControlStore, W: WalStore> Acceptor<C, W> {
             term: self.state.term,
             ok: true,
         })
+    }
+
+    /// The Elected handling of an acceptor built before bounded histories
+    /// (test-only, see `legacy`): positional matching from index 0 and the
+    /// proposer history's first LSN when nothing matches.
+    #[cfg(test)]
+    fn handle_elected_legacy(
+        &mut self,
+        start_lsn: u64,
+        term_history: TermHistory,
+        sk_th: &TermHistory,
+    ) -> Result<Message> {
+        let flush = self.wal.flush_lsn();
+        let lcp = tests::positional_common_point(&term_history, sk_th, flush)?;
+        let expected = match lcp {
+            Some(lsn) => lsn,
+            None if sk_th.0.is_empty() && self.wal.is_empty() => start_lsn,
+            None => term_history
+                .0
+                .first()
+                .map(|e| e.lsn)
+                .ok_or_else(|| anyhow!("elected message carries an empty term history"))?,
+        };
+        if expected != start_lsn {
+            bail!(
+                "elected start_lsn {start_lsn} does not match the divergence point \
+                 {expected} computed here (flush moved?); retry the handshake"
+            );
+        }
+        if start_lsn < self.state.commit_lsn {
+            bail!(
+                "refusing to truncate at {start_lsn} BELOW the committed position {}",
+                self.state.commit_lsn
+            );
+        }
+        self.adopt(start_lsn, term_history)
     }
 
     /// Append records: only legal in the exact term we acknowledged via
@@ -1236,10 +1326,13 @@ async fn process_blocking<C: ControlStore + 'static, W: WalStore + 'static>(
         _ => None,
     };
     if let Some(history) = history {
-        let header_size = 512usize.saturating_add(history.header_bytes());
         anyhow::ensure!(
-            header_size <= MAX_HEADER_BYTES,
-            "term history exceeds the bounded response header"
+            history.fits_message_header(),
+            "term history ({} entries, {} header bytes) exceeds the bounded response \
+             header; if it is this acceptor's stored history, re-seed it (stop it, move \
+             its data dir aside, start it empty)",
+            history.0.len(),
+            history.header_bytes()
         );
     }
     let output = reserve(
@@ -2546,7 +2639,9 @@ mod tests {
 
     use std::collections::VecDeque;
 
-    use crate::quorum::proposer::{compute_start, next_history, pick_donor, quorum_horizon};
+    use crate::quorum::proposer::{
+        compute_start, next_history, pick_donor, quorum_horizon, same_log_view,
+    };
 
     fn wal_range(a: &Acceptor<MemControl, MemWal>, from: u64, to: u64) -> Vec<u8> {
         if from == to {
@@ -2560,7 +2655,7 @@ mod tests {
     /// answers a vote or adopts an election.
     fn assert_fits_header(what: &str, history: &TermHistory, msg: &Message) {
         assert!(
-            512 + history.header_bytes() <= MAX_HEADER_BYTES,
+            history.fits_message_header(),
             "{what}: a term history of {} entries no longer fits the bounded header",
             history.0.len()
         );
@@ -2603,45 +2698,242 @@ mod tests {
         max_history: usize,
         divergent_tails_truncated: u64,
         lagging_caught_up: u64,
+        /// Refused, and the full history refuses it too (its divergence
+        /// point is below the base): the keeper must be re-seeded anyway.
         fenced_below_base: u64,
+        /// Refused only because bounding lost every term the keeper shares
+        /// with the elected history, where the full history would have
+        /// caught it up: a re-seed it would not have needed. Only a floor
+        /// no quorum holds (a load-time heal) can cause one.
+        refused_by_pruning: u64,
+        heals: u64,
+        /// Heals that changed the stored history.
+        heals_pruned: u64,
+        handshake_rejoins: u64,
+        handshake_refusals: u64,
+        reelections: u64,
+    }
+
+    /// One elected term as the simulated proposer holds it.
+    struct SimElection {
+        term: u64,
+        history: TermHistory,
+        /// The SHADOW: the same history without any pruning.
+        full_history: TermHistory,
+        base: u64,
+    }
+
+    /// Elections between two re-elections by the same proposer (which
+    /// extends its own last history instead of the donor's).
+    const REELECT_EVERY: u64 = 7;
+
+    /// One keeper joining `el` (in the election or later through a
+    /// handshake): its start from the bounded histories must be the start
+    /// the full histories give whenever it is accepted, and every keeper
+    /// the full histories refuse is refused. Accepted: Elected, catch-up
+    /// to the head of `truth`, `true`. Refused: the acceptor also refuses
+    /// the start the pre-fix proposer sent (the bounded history's first
+    /// LSN) when no term is in common, then `false` (re-seed it).
+    #[allow(clippy::too_many_arguments)]
+    fn join_keeper(
+        what: &str,
+        keeper: &mut Acceptor<MemControl, MemWal>,
+        shadow: &mut TermHistory,
+        voted: &TermHistory,
+        flush: u64,
+        el: &SimElection,
+        truth: &[u8],
+        horizon: u64,
+        stats: &mut RunStats,
+    ) -> bool {
+        let base = el.base;
+        let bounded = compute_start(&el.history, voted, flush, el.term, base).unwrap();
+        let unbounded =
+            compute_start(&el.full_history, &shadow.up_to(flush), flush, el.term, base).unwrap();
+        // Bounding keeps the highest common term or loses every common
+        // term: a start computed at all is the full histories' start.
+        if let (Some(s), true) = (bounded, flush > 0) {
+            assert_eq!(
+                unbounded,
+                Some(s),
+                "{what}: start {s} (base {base}) where the full history says {unbounded:?}"
+            );
+        }
+        let Some(start) = bounded.filter(|s| *s >= base) else {
+            if bounded.is_none() && flush > 0 && unbounded.is_some_and(|s| s >= base) {
+                stats.refused_by_pruning += 1;
+            } else {
+                stats.fenced_below_base += 1;
+            }
+            if bounded.is_none() {
+                let first = el.history.0.first().unwrap().lsn;
+                let resp = keeper.process(Message::Elected {
+                    term: el.term,
+                    start_lsn: first,
+                    term_history: el.history.clone(),
+                });
+                assert!(
+                    matches!(&resp, Message::Error { message } if message.contains("no term in common")),
+                    "{what}: a keeper with no common term accepted start {first}: {resp:?}"
+                );
+            }
+            return false;
+        };
+        let msg = Message::Elected {
+            term: el.term,
+            start_lsn: start,
+            term_history: el.history.clone(),
+        };
+        assert_fits_header(what, &el.history, &msg);
+        let resp = keeper.process(msg);
+        assert!(
+            matches!(resp, Message::ElectedResp { ok: true, .. }),
+            "{what}: refused start {start}: {resp:?}"
+        );
+        *shadow = el.full_history.clone();
+        if start < flush {
+            stats.divergent_tails_truncated += 1;
+        }
+        let head = truth.len() as u64;
+        if start < head {
+            let bytes = &truth[start as usize..];
+            ok_append(keeper, el.term, start, bytes, head, horizon);
+        }
+        true
+    }
+
+    fn granted_vote(
+        what: &str,
+        keeper: &mut Acceptor<MemControl, MemWal>,
+        term: u64,
+    ) -> (u64, u64, TermHistory, u64) {
+        let resp = vote(keeper, term);
+        let Message::VoteResponse {
+            granted,
+            flush_lsn,
+            last_log_term,
+            term_history,
+            horizon_lsn,
+            bounded_history,
+            ..
+        } = &resp
+        else {
+            panic!("{what}: vote response expected, got {resp:?}");
+        };
+        assert_fits_header(what, term_history, &resp);
+        assert!(*granted, "{what}: vote refused");
+        assert!(
+            *bounded_history,
+            "{what}: a current acceptor advertises bounding"
+        );
+        (
+            *flush_lsn,
+            *last_log_term,
+            term_history.clone(),
+            *horizon_lsn,
+        )
     }
 
     /// Drives three in-memory acceptors through `elections` elections the
-    /// way `Quorum::open` does (vote, donor, recovery, bounded history,
+    /// way the proposer does (vote, donor, recovery, bounded history,
     /// per-acceptor start, catch-up, then writes), mixing idle terms,
     /// short outages (a keeper that falls behind with an unacknowledged
     /// tail and comes back) and long ones (a keeper that falls behind
     /// across a pruned, garbage-collected range and must be fenced and
-    /// re-seeded).
+    /// re-seeded). Every `REELECT_EVERY`-th election is a re-election
+    /// (`reelect`: the proposer extends its own last history, checked
+    /// against the donor's with `same_log_view`); a keeper back from an
+    /// outage joins the running term through a handshake every other time
+    /// (`handshake`: the base is that election's, which never heard the
+    /// returning keeper's horizon). With `heal_every`, a keeper restarts
+    /// that often with its stored history bounded at its OWN horizon (the
+    /// load-time heal) or, every other time, at its commit (a horizon that
+    /// ran ahead of the others'): floors no quorum is known to hold.
     ///
     /// Next to every keeper it keeps a SHADOW of the unbounded history the
-    /// keeper would store without pruning, and checks each election
-    /// against it: the same `last_log_term` (so the same donor), and the
-    /// same start for every keeper the proposer can still catch up — a
-    /// keeper whose full-history start is below the base must also be
-    /// below it with bounded histories. It checks the committed log too:
-    /// every acknowledged write survives every failover exactly once.
-    fn run_elections(elections: u64) -> RunStats {
+    /// keeper would store without pruning, and checks each join against
+    /// it (`join_keeper`): the same `last_log_term` (so the same donor),
+    /// the same start for every keeper accepted, and every keeper the full
+    /// history refuses is refused. It checks the committed log too: every
+    /// acknowledged write survives every failover exactly once.
+    fn run_elections(elections: u64, heal_every: Option<u64>) -> RunStats {
         let mut keepers: Vec<Acceptor<MemControl, MemWal>> =
             (0..3).map(|_| mem_acceptor()).collect();
         let mut full: Vec<TermHistory> = vec![TermHistory::default(); 3];
         let mut down_until = [0u64; 3];
         let mut returning = [false; 3];
-        let mut reseed = [false; 3];
         // The committed log from lsn 0: what a client was told is durable.
         let mut truth: Vec<u8> = Vec::new();
         let mut commits: VecDeque<u64> = VecDeque::new();
         let mut next_seq = 1u64;
         let mut stats = RunStats::default();
         let mut last_in_sync = Vec::new();
+        let mut prev: Option<SimElection> = None;
+        let mut horizon = 0u64;
+        // Operator replaces a fenced keeper by an empty one.
+        fn reseed(
+            keepers: &mut [Acceptor<MemControl, MemWal>],
+            full: &mut [TermHistory],
+            returning: &mut [bool; 3],
+            i: usize,
+        ) {
+            keepers[i] = mem_acceptor();
+            full[i] = TermHistory::default();
+            returning[i] = false;
+        }
         for e in 1..=elections {
-            for i in 0..3 {
-                if reseed[i] {
-                    // Operator replaces the fenced keeper by an empty one.
-                    keepers[i] = mem_acceptor();
-                    full[i] = TermHistory::default();
-                    reseed[i] = false;
-                    returning[i] = false;
+            // The load-time heal, on a keeper that restarts now.
+            if let Some(n) = heal_every {
+                if e % n == 0 {
+                    let i = (e / n) as usize % 3;
+                    let flush = keepers[i].wal.flush_lsn();
+                    let before = keepers[i].state.term_history.clone();
+                    if (e / n) % 2 == 0 {
+                        // At its own horizon, as `Acceptor::new` heals.
+                        bound_at_own_horizon(&mut keepers[i].state, flush);
+                    } else {
+                        // At a horizon that ran ahead of every other
+                        // keeper's (the review probe's A): the most a heal
+                        // can prune.
+                        let mut ahead = keepers[i].state.clone();
+                        ahead.horizon_lsn = ahead.commit_lsn;
+                        bound_at_own_horizon(&mut ahead, flush);
+                        keepers[i].state.term_history = ahead.term_history;
+                    }
+                    stats.heals += 1;
+                    if keepers[i].state.term_history != before {
+                        stats.heals_pruned += 1;
+                    }
+                }
+            }
+            // A keeper back from an outage joins the running term through
+            // a handshake every other time; otherwise it waits for this
+            // election.
+            if let Some(el) = &prev {
+                for i in 0..3 {
+                    if !(returning[i] && down_until[i] == e && e % 2 == 0) {
+                        continue;
+                    }
+                    let what = format!("election {e}: handshake of keeper {i} into {}", el.term);
+                    let (flush, _, voted, _) = granted_vote(&what, &mut keepers[i], el.term);
+                    if join_keeper(
+                        &what,
+                        &mut keepers[i],
+                        &mut full[i],
+                        &voted,
+                        flush,
+                        el,
+                        &truth,
+                        horizon,
+                        &mut stats,
+                    ) {
+                        stats.handshake_rejoins += 1;
+                        stats.lagging_caught_up += 1;
+                        returning[i] = false;
+                    } else {
+                        stats.handshake_refusals += 1;
+                        reseed(&mut keepers, &mut full, &mut returning, i);
+                    }
                 }
             }
             let live: Vec<usize> = (0..3).filter(|&i| down_until[i] <= e).collect();
@@ -2653,33 +2945,30 @@ mod tests {
             let mut horizons = Vec::new();
             let mut candidates = Vec::new();
             for &i in &live {
-                let resp = vote(&mut keepers[i], term);
-                let Message::VoteResponse {
-                    granted,
-                    flush_lsn,
-                    last_log_term,
-                    term_history,
-                    horizon_lsn,
-                    ..
-                } = &resp
-                else {
-                    panic!("election {e}: vote response expected, got {resp:?}");
-                };
-                assert_fits_header(&format!("vote of term {term}"), term_history, &resp);
-                assert!(*granted, "election {e}: vote refused");
+                let what = format!("election {e}: vote of keeper {i} for {term}");
+                let (f, llt, h, z) = granted_vote(&what, &mut keepers[i], term);
                 assert_eq!(
-                    *last_log_term,
-                    full[i].last_log_term(*flush_lsn),
-                    "election {e}: bounding changed keeper {i}'s last_log_term"
+                    llt,
+                    full[i].last_log_term(f),
+                    "{what}: bounding changed the last_log_term"
                 );
-                flush[i] = *flush_lsn;
-                vh[i] = term_history.clone();
-                horizons.push(*horizon_lsn);
-                candidates.push((i, *last_log_term, *flush_lsn));
+                flush[i] = f;
+                vh[i] = h;
+                horizons.push(z);
+                candidates.push((i, llt, f));
             }
             let donor = pick_donor(&candidates).unwrap();
             let term_start = flush[donor];
-            let base = *horizons.iter().max().unwrap();
+            let reelect = prev.is_some() && e % REELECT_EVERY == 0;
+            // A re-electing proposer streams from its own retained base,
+            // which the horizons it sent have moved.
+            let base =
+                horizons
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap()
+                    .max(if reelect { horizon } else { 0 });
             // Recovery: no committed byte may be missing from the donor.
             let committed = truth.len() as u64;
             assert!(
@@ -2693,78 +2982,67 @@ mod tests {
             );
             let recovered = wal_range(&keepers[donor], committed, term_start);
             truth.extend_from_slice(&recovered);
-            let history =
-                next_history(&vh[donor], term, term_start, quorum_horizon(&horizons)).unwrap();
+            let floor = Some(quorum_horizon(&horizons).min(base));
+            let prev_history = match &prev {
+                Some(p) if reelect => {
+                    // The proposer's own view must be the donor's, whatever
+                    // floors each was bounded at; a moved term start is not.
+                    let ours = p.history.up_to(term_start);
+                    assert!(
+                        same_log_view(&ours, &vh[donor]),
+                        "election {e}: re-election view {ours:?} vs donor {:?}",
+                        vh[donor]
+                    );
+                    let mut forked = vh[donor].clone();
+                    forked.0.last_mut().unwrap().lsn += 1;
+                    assert!(!same_log_view(&ours, &forked), "election {e}: fork unseen");
+                    stats.reelections += 1;
+                    p.history.clone()
+                }
+                _ => vh[donor].clone(),
+            };
+            let history = next_history(&prev_history, term, term_start, floor).unwrap();
             let mut full_history = full[donor].up_to(term_start);
             full_history.0.push(TermLsn {
                 term,
                 lsn: term_start,
             });
             stats.max_history = stats.max_history.max(history.0.len());
+            let el = SimElection {
+                term,
+                history,
+                full_history,
+                base,
+            };
             // Per-keeper start + elected handshake + catch-up.
-            let commit = truth.len() as u64;
-            let horizon = commits
+            horizon = commits
                 .len()
                 .checked_sub(HORIZON_LAG)
                 .map_or(0, |k| commits[k]);
             let mut in_sync = Vec::new();
             for &i in &live {
-                let start = compute_start(&history, &vh[i], flush[i], term, base).unwrap();
-                let start_full = compute_start(
-                    &full_history,
-                    &full[i].up_to(flush[i]),
+                let what = format!("election {e}: keeper {i} joining {term}");
+                if join_keeper(
+                    &what,
+                    &mut keepers[i],
+                    &mut full[i],
+                    &vh[i],
                     flush[i],
-                    term,
-                    base,
-                )
-                .unwrap();
-                if keepers[i].wal.is_empty() {
-                    // A re-seeded keeper that holds no record yet joins at
-                    // the base (an unbounded history would still name the
-                    // terms it adopted at an empty flush position).
-                    assert!(start <= base, "election {e}: empty keeper {i}");
-                } else if start_full >= base {
-                    assert_eq!(
-                        start, start_full,
-                        "election {e}: keeper {i} gets another start than with the full history"
-                    );
+                    &el,
+                    &truth,
+                    horizon,
+                    &mut stats,
+                ) {
+                    if std::mem::take(&mut returning[i]) {
+                        stats.lagging_caught_up += 1;
+                    }
+                    in_sync.push(i);
                 } else {
-                    assert!(
-                        start < base,
-                        "election {e}: keeper {i} must stay refused (full-history start \
-                         {start_full} < base {base}) but bounded start is {start}"
-                    );
+                    reseed(&mut keepers, &mut full, &mut returning, i);
                 }
-                if start < base {
-                    stats.fenced_below_base += 1;
-                    reseed[i] = true;
-                    continue;
-                }
-                let msg = Message::Elected {
-                    term,
-                    start_lsn: start,
-                    term_history: history.clone(),
-                };
-                assert_fits_header(&format!("election of term {term}"), &history, &msg);
-                let resp = keepers[i].process(msg);
-                assert!(
-                    matches!(resp, Message::ElectedResp { ok: true, .. }),
-                    "election {e}: keeper {i} refused start {start}: {resp:?}"
-                );
-                full[i] = full_history.clone();
-                if start < flush[i] {
-                    stats.divergent_tails_truncated += 1;
-                }
-                if start < term_start {
-                    let bytes = &truth[start as usize..term_start as usize];
-                    ok_append(&mut keepers[i], term, start, bytes, commit, horizon);
-                }
-                if std::mem::take(&mut returning[i]) {
-                    stats.lagging_caught_up += 1;
-                }
-                in_sync.push(i);
             }
             assert!(in_sync.len() >= 2, "election {e}: no quorum caught up");
+            let commit = truth.len() as u64;
             // Writes: every fourth term is idle (a restart that wrote
             // nothing); the others acknowledge one or two statements.
             if e % 4 != 0 {
@@ -2802,6 +3080,7 @@ mod tests {
                 in_sync.retain(|&i| i != x);
             }
             last_in_sync = in_sync;
+            prev = Some(el);
         }
         // Exactly-once: the committed log holds every acknowledged
         // statement once, in order, and no unacknowledged one.
@@ -2833,7 +3112,7 @@ mod tests {
     // vote or election header and no proposer could be elected again.
     #[test]
     fn many_elections_keep_the_term_history_bounded() {
-        let stats = run_elections(LONG_RUN_ELECTIONS);
+        let stats = run_elections(LONG_RUN_ELECTIONS, None);
         eprintln!("{LONG_RUN_ELECTIONS} elections: {stats:?}");
         // One entry per term that wrote above the quorum horizon (which
         // trails by HORIZON_LAG elections), plus the current term.
@@ -2842,17 +3121,50 @@ mod tests {
             "term history grew to {} entries",
             stats.max_history
         );
-        // The schedule exercised both lagging-keeper outcomes.
+        // The schedule exercised both lagging-keeper outcomes, through
+        // elections and handshakes, and re-elections.
         assert!(stats.lagging_caught_up >= 10, "{stats:?}");
         assert!(stats.divergent_tails_truncated >= 10, "{stats:?}");
         assert!(stats.fenced_below_base >= 5, "{stats:?}");
+        assert!(stats.handshake_rejoins >= 10, "{stats:?}");
+        assert!(stats.handshake_refusals >= 1, "{stats:?}");
+        assert!(
+            stats.reelections >= LONG_RUN_ELECTIONS / REELECT_EVERY / 2,
+            "{stats:?}"
+        );
+        // Quorum-held floors only: bounding never costs a re-seed.
+        assert_eq!(stats.refused_by_pruning, 0, "{stats:?}");
+    }
+
+    // The same run with keepers that restart from a healed history (bounded
+    // at their own horizon, which no quorum is known to hold), then serve
+    // as donors and hand that history on. Every keeper the full histories
+    // refuse is still refused, and every accepted keeper gets the full
+    // histories' start; the heal may cost a re-seed, never a divergent log.
+    #[test]
+    fn healed_histories_never_admit_a_divergent_tail() {
+        let stats = run_elections(LONG_RUN_ELECTIONS, Some(13));
+        eprintln!("{LONG_RUN_ELECTIONS} elections with heals: {stats:?}");
+        assert!(stats.heals >= LONG_RUN_ELECTIONS / 13, "{stats:?}");
+        assert!(stats.heals_pruned >= stats.heals / 4, "{stats:?}");
+        // Some heal pruned a term a returning keeper still shared: it was
+        // refused (both sides) where the full history would catch it up.
+        assert!(stats.refused_by_pruning >= 1, "{stats:?}");
+        assert!(stats.max_history <= HORIZON_LAG + 8, "{stats:?}");
+        assert!(stats.fenced_below_base >= 5, "{stats:?}");
+        assert!(stats.handshake_rejoins >= 10, "{stats:?}");
+        assert!(
+            stats.reelections >= LONG_RUN_ELECTIONS / REELECT_EVERY / 2,
+            "{stats:?}"
+        );
     }
 
     // A keeper that fell behind across a pruned range: its last common
     // term with the proposer is gone from the bounded history, and the
-    // records it would need are gone from the retained log. It is refused
-    // (start below the base) exactly as the full history refuses it, and
-    // its divergent, never-acknowledged tail is never adopted.
+    // records it would need are gone from the retained log. Both sides
+    // refuse it (the proposer has no start, the acceptor no divergence
+    // point), as the full history refuses it below the base; its
+    // divergent, never-acknowledged tail is never adopted.
     #[test]
     fn keeper_behind_a_pruned_range_is_refused_like_with_the_full_history() {
         // Full history: terms 1..=9 each started 100 bytes apart; the
@@ -2872,19 +3184,31 @@ mod tests {
         let lagging_flush = 150;
         // The quorum horizon (and thus the base) is 650.
         let base = 650;
-        let bounded = next_history(&full.up_to(799), 9, 800, 650).unwrap();
+        let bounded = next_history(&full.up_to(799), 9, 800, Some(650)).unwrap();
         assert_eq!(bounded, th(&[(7, 600), (8, 700), (9, 800)]));
         let start_full = compute_start(&full, &lagging, lagging_flush, 9, base).unwrap();
         let start = compute_start(&bounded, &lagging, lagging_flush, 9, base).unwrap();
-        assert_eq!(start_full, 150);
-        assert_eq!(start, 600);
-        assert!(start < base && start_full < base);
-        // The acceptor computes its side of the handshake from the same
-        // histories and lands on the same point, so the two never disagree.
+        assert_eq!(start_full, Some(150));
+        assert!(start_full.unwrap() < base);
+        assert_eq!(start, None);
         assert_eq!(
             find_highest_common_point(&bounded, &lagging, lagging_flush).unwrap(),
             None
         );
+        // The acceptor refuses whatever start it is sent, including the
+        // bounded history's first LSN (what the proposer used to send).
+        let mut a = mem_acceptor();
+        a.state.term_history = lagging.clone();
+        a.wal.log = Some((0, vec![1; lagging_flush as usize]));
+        for start in [600, 650, 800] {
+            let resp = elect(&mut a, 9, start, bounded.clone());
+            assert!(
+                matches!(&resp, Message::Error { message } if message.contains("no term in common")),
+                "start {start}: {resp:?}"
+            );
+        }
+        assert_eq!(a.wal.flush_lsn(), lagging_flush, "nothing truncated");
+        assert_eq!(a.state.term_history, lagging, "nothing adopted");
         // A different split of the same log is a corruption, not a match.
         assert!(compute_start(&bounded, &th(&[(8, 650)]), 700, 9, base).is_err());
     }
@@ -2897,21 +3221,249 @@ mod tests {
         let full = th(&[(1, 0), (2, 100), (3, 200), (4, 300), (5, 400)]);
         let lagging = th(&[(1, 0), (2, 100), (3, 200)]);
         let base = 150;
-        let bounded = next_history(&full.up_to(399), 5, 400, 150).unwrap();
+        let bounded = next_history(&full.up_to(399), 5, 400, Some(150)).unwrap();
         assert_eq!(bounded, th(&[(2, 100), (3, 200), (4, 300), (5, 400)]));
         // Stopped inside term 3 with an unacked tail beyond term 4's start.
         for flush in [250, 320] {
             let start_full = compute_start(&full, &lagging, flush, 5, base).unwrap();
             let start = compute_start(&bounded, &lagging, flush, 5, base).unwrap();
             assert_eq!(start, start_full);
-            assert_eq!(start, flush.min(300));
+            assert_eq!(start, Some(flush.min(300)));
+        }
+    }
+
+    // An acceptor that holds no record joins at the proposer's start even
+    // when the terms its history names were pruned from the elected one.
+    #[test]
+    fn empty_log_joins_whatever_terms_its_history_names() {
+        let mut a = mem_acceptor();
+        a.state.term_history = th(&[(3, 0)]);
+        let resp = elect(&mut a, 9, 650, th(&[(7, 600), (9, 800)]));
+        assert!(
+            matches!(resp, Message::ElectedResp { ok: true, .. }),
+            "{resp:?}"
+        );
+        assert_eq!(
+            compute_start(&th(&[(7, 600), (9, 800)]), &th(&[(3, 0)]), 0, 9, 650).unwrap(),
+            Some(650)
+        );
+    }
+
+    /// The probe from the review: 2,000 terms (about 26 KB of history) and
+    /// three keepers. A saw the horizon reach 15,000 while B was away
+    /// (B's horizon is 120); C has been away since term 1 with an
+    /// unacknowledged term-1 tail [100, 20,000). Election 2001 (A, B) then
+    /// election 2002 (B, C). Returns C's start with the bounded histories
+    /// and with the full ones, the base of election 2002, and C's answer
+    /// when it is sent the bounded history's first LSN.
+    fn heal_probe(a_history: TermHistory) -> (Option<u64>, Option<u64>, u64, Message) {
+        let start_of = |t: u64| if t == 1 { 0 } else { 100 + 10 * (t - 2) };
+        let full = th(&(1..=2000u64).map(|t| (t, start_of(t))).collect::<Vec<_>>());
+        let mk = |hist: TermHistory, term: u64, commit: u64, horizon: u64, flush: usize, fill| {
+            let state = PersistentState {
+                term,
+                term_history: hist,
+                commit_lsn: commit,
+                horizon_lsn: horizon,
+                ..PersistentState::new(1)
+            };
+            let mut wal = MemWal::new();
+            wal.log = Some((0, vec![fill; flush]));
+            Acceptor::new(state, MemControl::new(), wal)
+        };
+        let mut a = mk(a_history, 2000, 20_100, 15_000, 20_100, 0);
+        let mut b = mk(full.clone(), 2000, 20_090, 120, 20_090, 0);
+        let mut c = mk(th(&[(1, 0)]), 1, 100, 0, 20_000, 7);
+        // A history this size still votes: the load-time heal leaves it.
+        assert_eq!(b.state.term_history, full);
+        // Election 2001: A (the donor) and B.
+        let (fa, la, ha, za) = granted_vote("A for 2001", &mut a, 2001);
+        let (fb, lb, hb, zb) = granted_vote("B for 2001", &mut b, 2001);
+        assert_eq!(pick_donor(&[(0, la, fa), (1, lb, fb)]), Some(0));
+        let base1 = za.max(zb);
+        let p1 = next_history(&ha, 2001, fa, Some(quorum_horizon(&[za, zb]).min(base1))).unwrap();
+        let sb = compute_start(&p1, &hb, fb, 2001, base1).unwrap().unwrap();
+        assert!(sb >= base1);
+        let r = elect(&mut b, 2001, sb, p1);
+        assert!(matches!(r, Message::ElectedResp { ok: true, .. }), "{r:?}");
+        // Its proposer dies before any append reaches B; A goes down.
+        // Election 2002: B (the donor) and C.
+        let (fb, lb, hb, zb) = granted_vote("B for 2002", &mut b, 2002);
+        let (fc, lc, hc, zc) = granted_vote("C for 2002", &mut c, 2002);
+        assert_eq!(pick_donor(&[(0, lb, fb), (1, lc, fc)]), Some(0));
+        let base2 = zb.max(zc);
+        let p2 = next_history(&hb, 2002, fb, Some(quorum_horizon(&[zb, zc]).min(base2))).unwrap();
+        let start_c = compute_start(&p2, &hc, fc, 2002, base2).unwrap();
+        let mut full_p2 = full.up_to(fb);
+        full_p2.0.push(TermLsn {
+            term: 2002,
+            lsn: fb,
+        });
+        let start_c_full = compute_start(&full_p2, &th(&[(1, 0)]), fc, 2002, base2).unwrap();
+        let first = p2.0.first().unwrap().lsn;
+        let answer = elect(&mut c, 2002, first, p2);
+        // Whatever C answered, its unacknowledged tail is still its own:
+        // nothing was adopted on top of it.
+        if !matches!(answer, Message::ElectedResp { ok: true, .. }) {
+            assert_eq!(c.wal.flush_lsn(), 20_000);
+            assert_eq!(wal_range(&c, 100, 104), vec![7; 4]);
+        }
+        (start_c, start_c_full, base2, answer)
+    }
+
+    // The review's probe, as written: a 26 KB history is not healed (it
+    // still fits a vote), so nothing is pruned above a quorum-held floor;
+    // C, whose divergence point (100) is below the base, is refused on
+    // both sides. Before the fix the load-time heal bounded A at 15,000
+    // and C was admitted at a start above its divergence point, keeping
+    // stray term-1 bytes under the elected log.
+    #[test]
+    fn review_probe_a_votable_history_is_not_healed_and_c_stays_fenced() {
+        let start_of = |t: u64| if t == 1 { 0 } else { 100 + 10 * (t - 2) };
+        let full = th(&(1..=2000u64).map(|t| (t, start_of(t))).collect::<Vec<_>>());
+        let (start_c, start_c_full, base2, answer) = heal_probe(full);
+        assert!(
+            start_c_full.is_some_and(|s| s < base2),
+            "{start_c_full:?} {base2}"
+        );
+        assert!(
+            start_c.is_none_or(|s| s < base2),
+            "C admitted at {start_c:?}"
+        );
+        assert!(matches!(answer, Message::Error { .. }), "{answer:?}");
+    }
+
+    // The same probe with A starting from a history healed at its own
+    // horizon (15,000), the floor no quorum holds: the history A hands on
+    // shares no term with C, and both sides refuse C instead of admitting
+    // it at the bounded history's first LSN.
+    #[test]
+    fn review_probe_a_healed_history_cannot_admit_a_divergent_tail() {
+        let start_of = |t: u64| if t == 1 { 0 } else { 100 + 10 * (t - 2) };
+        let full = th(&(1..=2000u64).map(|t| (t, start_of(t))).collect::<Vec<_>>());
+        let mut healed = PersistentState {
+            term_history: full.clone(),
+            commit_lsn: 20_100,
+            horizon_lsn: 15_000,
+            ..PersistentState::new(1)
+        };
+        bound_at_own_horizon(&mut healed, 20_100);
+        assert!(healed.term_history.0.first().unwrap().lsn > 10_000);
+        let (start_c, start_c_full, base2, answer) = heal_probe(healed.term_history);
+        assert!(
+            start_c_full.is_some_and(|s| s < base2),
+            "{start_c_full:?} {base2}"
+        );
+        assert_eq!(start_c, None, "no term in common: refused");
+        assert!(
+            matches!(&answer, Message::Error { message } if message.contains("no term in common")),
+            "{answer:?}"
+        );
+    }
+
+    /// The common point of an acceptor built before bounded histories:
+    /// positional matching from index 0 (the legacy proposer's and
+    /// acceptor's rule), test-only so the mixed-version paths can run.
+    pub(super) fn positional_common_point(
+        prop_th: &TermHistory,
+        sk_th: &TermHistory,
+        sk_wal_end: u64,
+    ) -> Result<Option<u64>> {
+        let mut last: Option<usize> = None;
+        for i in 0..prop_th.0.len().min(sk_th.0.len()) {
+            if prop_th.0[i].term != sk_th.0[i].term {
+                break;
+            }
+            if prop_th.0[i].lsn != sk_th.0[i].lsn {
+                bail!(
+                    "term histories disagree on the start of term {}",
+                    prop_th.0[i].term
+                );
+            }
+            last = Some(i);
+        }
+        let Some(i) = last else {
+            return Ok(None);
+        };
+        if i == prop_th.0.len() - 1 {
+            return Ok(Some(sk_wal_end));
+        }
+        let sk_end = sk_th.0.get(i + 1).map_or(sk_wal_end, |e| e.lsn);
+        Ok(Some(prop_th.0[i + 1].lsn.min(sk_end)))
+    }
+
+    // A legacy acceptor (no capability) matches by position: it adopts an
+    // election in the legacy shape the new proposer sends it, and refuses
+    // a collapsed one whose positions moved. A current acceptor adopts
+    // either. Only a legacy acceptor omits the capability.
+    #[test]
+    fn legacy_acceptor_matches_the_legacy_shape_only() {
+        let stored = th(&[(1, 0), (2, 10), (3, 10), (4, 30)]);
+        let mk = |legacy: bool| {
+            let mut a = mem_acceptor();
+            a.legacy = legacy;
+            a.state.term = 4;
+            a.state.term_history = stored.clone();
+            a.wal.log = Some((0, vec![0; 50]));
+            a
+        };
+        let legacy5 = next_history(&stored, 5, 50, None).unwrap();
+        let bounded5 = next_history(&stored, 5, 50, Some(0)).unwrap();
+        assert_eq!(bounded5, th(&[(1, 0), (3, 10), (4, 30), (5, 50)]));
+        // The new proposer computes the same start for both shapes.
+        assert_eq!(
+            compute_start(&legacy5, &stored, 50, 5, 0).unwrap(),
+            Some(50)
+        );
+        assert_eq!(
+            compute_start(&bounded5, &stored, 50, 5, 0).unwrap(),
+            Some(50)
+        );
+        // Positionally the collapsed shape diverges at term 2's slot (10).
+        assert_eq!(
+            positional_common_point(&bounded5, &stored, 50).unwrap(),
+            Some(10)
+        );
+        let mut old = mk(true);
+        let resp = vote(&mut old, 5);
+        assert!(matches!(
+            resp,
+            Message::VoteResponse {
+                bounded_history: false,
+                ..
+            }
+        ));
+        let resp = elect(&mut old, 5, 50, bounded5.clone());
+        assert!(matches!(resp, Message::Error { .. }), "{resp:?}");
+        let resp = elect(&mut old, 5, 50, legacy5.clone());
+        assert!(
+            matches!(resp, Message::ElectedResp { ok: true, .. }),
+            "{resp:?}"
+        );
+        for h in [bounded5, legacy5] {
+            let mut new = mk(false);
+            let resp = vote(&mut new, 5);
+            assert!(matches!(
+                resp,
+                Message::VoteResponse {
+                    bounded_history: true,
+                    ..
+                }
+            ));
+            let resp = elect(&mut new, 5, 50, h);
+            assert!(
+                matches!(resp, Message::ElectedResp { ok: true, .. }),
+                "{resp:?}"
+            );
         }
     }
 
     // Persisted state from before bounding: the same control JSON shape and
     // format still loads, and a history that overflowed the header (the
-    // cluster could not elect anymore) is bounded at the acceptor's own
-    // horizon so it votes again, with its last_log_term intact.
+    // acceptor could not vote anymore) is bounded at the acceptor's own
+    // horizon so it votes again, with its last_log_term intact. A history
+    // that still votes is left as stored, however large; one that cannot
+    // be healed is left too (and logged: the acceptor must be re-seeded).
     #[test]
     fn legacy_oversized_history_loads_and_votes_again() {
         let entries: Vec<(u64, u64)> = (1..=6000u64).map(|t| (t, (t - 1) * 1000)).collect();
@@ -2926,7 +3478,7 @@ mod tests {
         });
         let state = PersistentState::from_json(&legacy).unwrap();
         assert_eq!(state.term_history.0.len(), 6000);
-        assert!(512 + state.term_history.header_bytes() > MAX_HEADER_BYTES);
+        assert!(!state.term_history.fits_message_header());
         let mut wal = MemWal::new();
         wal.log = Some((0, vec![0; 5_999_500]));
         let mut a = Acceptor::new(state, MemControl::new(), wal);
@@ -2955,5 +3507,32 @@ mod tests {
         };
         let a = Acceptor::new(small.clone(), MemControl::new(), MemWal::new());
         assert_eq!(a.state.term_history, small.term_history);
+        // Larger than the old heal threshold (a quarter of the header) but
+        // still votable: untouched.
+        let votable = PersistentState {
+            term_history: th(&entries[..2000]),
+            commit_lsn: 1_999_000,
+            horizon_lsn: 1_500_000,
+            ..PersistentState::new(1)
+        };
+        assert!(votable.term_history.header_bytes() > MAX_HEADER_BYTES / 4);
+        let mut wal = MemWal::new();
+        wal.log = Some((0, vec![0; 1_999_500]));
+        let a = Acceptor::new(votable.clone(), MemControl::new(), wal);
+        assert_eq!(a.state.term_history, votable.term_history);
+        // Oversized, and its own horizon is too low to bound it below the
+        // header: left as stored (an error tells the operator to re-seed),
+        // and the vote is refused before any response is built.
+        let stuck = PersistentState {
+            term_history: th(&entries),
+            commit_lsn: 5_999_000,
+            horizon_lsn: 1_000,
+            ..PersistentState::new(1)
+        };
+        let mut wal = MemWal::new();
+        wal.log = Some((0, vec![0; 5_999_500]));
+        let a = Acceptor::new(stuck.clone(), MemControl::new(), wal);
+        assert_eq!(a.state.term_history.0.len(), 6000);
+        assert!(!a.state.term_history.fits_message_header());
     }
 }

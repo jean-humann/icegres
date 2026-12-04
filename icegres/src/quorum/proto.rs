@@ -48,11 +48,20 @@ use crate::segment::{frame_bytes, scan_frame_bytes, FRAME_HEADER_BYTES, LOG_KIND
 pub(crate) const MAX_MESSAGE_BYTES: usize = 256 << 20;
 /// Bound JSON parser scratch and term-history headers independently of payloads.
 pub(crate) const MAX_HEADER_BYTES: usize = 64 << 10;
+/// Header bytes a vote response or election message needs besides its term
+/// history: an acceptor answers those only when `HISTORY_HEADER_RESERVE +
+/// history.header_bytes() <= MAX_HEADER_BYTES` (see
+/// [`TermHistory::fits_message_header`]).
+pub(crate) const HISTORY_HEADER_RESERVE: usize = 512;
 
 /// Marker the acceptor embeds in its wrong-tail-id greeting refusal and the
 /// proposer matches to classify the failure as PERMANENT for its run (FIX
 /// I5): errors cross the wire as strings, so the marker is the contract.
 pub(crate) const WRONG_CLUSTER_MARK: &str = "wrong cluster";
+
+/// Prefix of the error [`Conn::call`] returns for an acceptor's
+/// [`Message::Error`] response: tells a refusal from a transport failure.
+pub(crate) const ACCEPTOR_REFUSED_MARK: &str = "acceptor refused";
 
 /// Record kind: one acked tail statement (body = the shared op payload).
 pub(crate) const RECORD_FRAME: u8 = 0;
@@ -112,13 +121,22 @@ impl TermHistory {
     ///
     /// Matching a bounded history (by term, see [`highest_common_term`])
     /// gives the same divergence point as the full history whenever the
-    /// highest common term survives on both sides. That term is lost only
-    /// when one side holds a LATER entry below its floor; the full-history
-    /// divergence point then already lies below that floor, hence below the
-    /// proposer's base, and the bounded result is lower still. Either way
-    /// the proposer refuses to stream to that acceptor (`HsError::Behind`,
-    /// or `failed` in `open`), because the records it would need are gone.
-    /// So:
+    /// highest term the two FULL histories share survives on both sides.
+    /// When it does not, the bounded histories share no term at all
+    /// (pruning removes a prefix, so every lower shared term went with it),
+    /// and an acceptor that holds records then has no divergence point the
+    /// bounded history can name. Both sides REFUSE it: the proposer treats
+    /// it as behind (`compute_start` returns `None`: `HsError::Behind`, or
+    /// `failed` in `open`) and the acceptor rejects the `Elected`. Bounding
+    /// can thus turn an acceptance into a refusal, never into another
+    /// start, whatever the floor was. The quorum-held floor above only
+    /// keeps the refusals free: with every floor at or below the base, a
+    /// lost shared term means the full-history divergence point was below
+    /// the base too, so that acceptor was refused anyway. A history bounded
+    /// at a floor no quorum holds (the load-time bound of an oversized
+    /// legacy history, see `Acceptor::new`) can cost the catch-up of a
+    /// lagging acceptor, which is then re-seeded; it can never admit a
+    /// divergent log. So:
     ///
     /// * **fencing** is untouched: votes and term checks never read the
     ///   history;
@@ -174,6 +192,13 @@ impl TermHistory {
             .sum()
     }
 
+    /// Whether a vote response or an election message carrying this
+    /// history fits the message header. An acceptor whose stored history
+    /// does not fit can neither vote nor adopt an election.
+    pub fn fits_message_header(&self) -> bool {
+        HISTORY_HEADER_RESERVE.saturating_add(self.header_bytes()) <= MAX_HEADER_BYTES
+    }
+
     /// Entries whose start lsn is `<= lsn` — the switches that have
     /// actually happened within a log flushed up to `lsn` (strictly-after
     /// switches dropped; neon safekeeper.rs:100-109).
@@ -219,7 +244,16 @@ impl TermHistory {
             out.push(TermLsn { term, lsn });
         }
         let out = TermHistory(out);
-        out.validate()?;
+        if let Err(e) = out.validate() {
+            // A peer or a control file holds a history no proposer could
+            // have built: name it so the operator can find its origin.
+            tracing::error!(
+                entries = out.0.len(),
+                history = %v,
+                "refusing a term history whose terms do not strictly increase: {e:#}"
+            );
+            return Err(e);
+        }
         Ok(out)
     }
 }
@@ -265,8 +299,10 @@ pub(crate) fn highest_common_term(
 /// highest point common to both. The proposer's history conceptually
 /// extends to +infinity (it is the authority for its terms); the
 /// acceptor's ends at its flush position `sk_wal_end` — that asymmetry is
-/// the point. `None` = no common term at all (stream from the beginning).
-/// Matching is by term (see [`highest_common_term`]) so bounded histories
+/// the point. `None` = no common term at all: only an acceptor with an
+/// empty log can then join (at the proposer's base); one that holds
+/// records is refused, because a bounded history no longer names where
+/// its log diverged (see [`TermHistory::bounded`]). Matching is by term (see [`highest_common_term`]) so bounded histories
 /// compare. (Adapted from neon safekeeper.rs `TermHistory::find_highest_common_point`,
 /// :115-167.)
 pub(crate) fn find_highest_common_point(
@@ -442,6 +478,14 @@ pub(crate) enum Message {
         term_history: TermHistory,
         horizon_lsn: u64,
         commit_lsn: u64,
+        /// The acceptor matches term histories by term and stores bounded
+        /// ones. A proposer prunes or collapses the history it sends only
+        /// when every granted voter of its election sets this; otherwise
+        /// it sends the full legacy history, which an acceptor built before
+        /// bounding (absent field: `false`) matches by position. Unknown
+        /// header fields are ignored on decode, so old and new peers read
+        /// each other's messages.
+        bounded_history: bool,
     },
     Elected {
         term: u64,
@@ -515,11 +559,13 @@ impl Message {
                 term_history,
                 horizon_lsn,
                 commit_lsn,
+                bounded_history,
             } => (
                 serde_json::json!({"type": "vote_resp", "term": term, "granted": granted,
                                    "flush_lsn": flush_lsn, "last_log_term": last_log_term,
                                    "term_history": term_history.to_json(),
-                                   "horizon_lsn": horizon_lsn, "commit_lsn": commit_lsn}),
+                                   "horizon_lsn": horizon_lsn, "commit_lsn": commit_lsn,
+                                   "bounded_history": bounded_history}),
                 &[],
             ),
             Message::Elected {
@@ -641,6 +687,11 @@ impl Message {
                 term_history: jhistory(&header)?,
                 horizon_lsn: ju64(&header, "horizon_lsn")?,
                 commit_lsn: ju64(&header, "commit_lsn")?,
+                // Absent from acceptors built before bounded histories.
+                bounded_history: header
+                    .get("bounded_history")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             },
             "elected" => Message::Elected {
                 term: ju64(&header, "term")?,
@@ -805,7 +856,7 @@ impl Conn {
     pub async fn call(&mut self, msg: &Message) -> Result<Message> {
         write_message(&mut self.stream, msg).await?;
         match read_message(&mut self.stream).await? {
-            Message::Error { message } => bail!("acceptor refused: {message}"),
+            Message::Error { message } => bail!("{ACCEPTOR_REFUSED_MARK}: {message}"),
             resp => Ok(resp),
         }
     }
@@ -916,6 +967,7 @@ mod tests {
             term_history: th(&[(1, 0), (6, 40)]),
             horizon_lsn: 10,
             commit_lsn: 100,
+            bounded_history: true,
         });
         roundtrip(Message::Elected {
             term: 8,
@@ -948,6 +1000,71 @@ mod tests {
         roundtrip(Message::Error {
             message: "nope".into(),
         });
+    }
+
+    /// The `rest` bytes of a message whose header is `header` verbatim.
+    fn raw_rest(header: &serde_json::Value) -> Vec<u8> {
+        let header = serde_json::to_vec(header).unwrap();
+        let mut rest = (header.len() as u32).to_le_bytes().to_vec();
+        rest.extend_from_slice(&header);
+        rest
+    }
+
+    // Mixed versions during a rolling upgrade: an acceptor built before
+    // bounded histories sends a vote response without the capability (it
+    // decodes as `false`, so the proposer keeps the legacy history shape),
+    // and every decoder skips header fields it does not know, which is how
+    // a peer built before this field reads a new vote response. The
+    // decoder looks every field up by name; the one before this change did
+    // the same, so the tolerance holds in both directions.
+    #[test]
+    fn vote_response_capability_defaults_off_and_unknown_fields_are_ignored() {
+        let legacy = serde_json::json!({
+            "type": "vote_resp", "term": 7, "granted": true, "flush_lsn": 120,
+            "last_log_term": 6, "term_history": [[1, 0], [6, 40]],
+            "horizon_lsn": 10, "commit_lsn": 100,
+        });
+        let expected = Message::VoteResponse {
+            term: 7,
+            granted: true,
+            flush_lsn: 120,
+            last_log_term: 6,
+            term_history: th(&[(1, 0), (6, 40)]),
+            horizon_lsn: 10,
+            commit_lsn: 100,
+            bounded_history: false,
+        };
+        assert_eq!(Message::decode_rest(&raw_rest(&legacy)).unwrap(), expected);
+        // A newer peer: the capability plus fields this build does not know.
+        let mut newer = legacy.clone();
+        newer["bounded_history"] = serde_json::json!(true);
+        newer["some_future_field"] = serde_json::json!({"nested": [1, 2]});
+        let Message::VoteResponse {
+            bounded_history, ..
+        } = Message::decode_rest(&raw_rest(&newer)).unwrap()
+        else {
+            panic!("vote response expected");
+        };
+        assert!(bounded_history);
+        let mut greeting = serde_json::json!({
+            "type": "greeting_resp", "tail_id": "t", "term": 3, "flush_lsn": 9,
+        });
+        greeting["some_future_field"] = serde_json::json!(1);
+        assert_eq!(
+            Message::decode_rest(&raw_rest(&greeting)).unwrap(),
+            Message::GreetingResp {
+                tail_id: Some("t".into()),
+                term: 3,
+                flush_lsn: 9,
+            }
+        );
+        // What this build sends carries the capability by name, which a
+        // peer built before it skips.
+        let bytes = expected.encode().unwrap();
+        let header_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let header: serde_json::Value =
+            serde_json::from_slice(&bytes[12..12 + header_len]).unwrap();
+        assert_eq!(header["bounded_history"], serde_json::json!(false));
     }
 
     #[test]

@@ -745,6 +745,9 @@ mod tests {
         /// Segment-rotate override (tiny segments for GC-shape tests);
         /// preserved across `restart`.
         rotate: Option<u64>,
+        /// Behave like an acceptor built before bounded term histories;
+        /// preserved across `restart`.
+        legacy: bool,
         shutdown: Option<tokio::sync::oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -754,6 +757,16 @@ mod tests {
         bind: Option<&str>,
         node_id: u64,
         rotate: Option<u64>,
+    ) -> TestAcceptor {
+        spawn_acceptor_with(dir, bind, node_id, rotate, false)
+    }
+
+    fn spawn_acceptor_with(
+        dir: &Path,
+        bind: Option<&str>,
+        node_id: u64,
+        rotate: Option<u64>,
+        legacy: bool,
     ) -> TestAcceptor {
         let (addr_tx, addr_rx) = std_mpsc::channel();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -771,6 +784,7 @@ mod tests {
                     if let Some(n) = rotate {
                         a.wal.set_rotate_bytes(n);
                     }
+                    a.legacy = legacy;
                     let listener =
                         tokio::net::TcpListener::bind(want.as_deref().unwrap_or("127.0.0.1:0"))
                             .await
@@ -794,6 +808,7 @@ mod tests {
             dir: dir.to_path_buf(),
             node_id,
             rotate,
+            legacy,
             shutdown: Some(shutdown_tx),
             thread: Some(thread),
         }
@@ -814,7 +829,13 @@ mod tests {
         /// Restart on the SAME address and data dir.
         fn restart(&mut self) {
             assert!(self.thread.is_none(), "kill() first");
-            let mut fresh = spawn_acceptor(&self.dir, Some(&self.addr), self.node_id, self.rotate);
+            let mut fresh = spawn_acceptor_with(
+                &self.dir,
+                Some(&self.addr),
+                self.node_id,
+                self.rotate,
+                self.legacy,
+            );
             self.shutdown = fresh.shutdown.take();
             self.thread = fresh.thread.take();
             // `fresh` drops with both handles taken: its kill() is a no-op.
@@ -1435,6 +1456,107 @@ mod tests {
             let history =
                 crate::quorum::proto::TermHistory::from_json(&control["term_history"]).unwrap();
             assert!(term >= REOPENS, "only {term} terms were elected");
+            assert!(
+                history.0.len() <= 4,
+                "after {term} terms the persisted history holds {} entries: {history:?}",
+                history.0.len()
+            );
+        }
+    }
+
+    fn persisted_history(a: &TestAcceptor) -> (u64, crate::quorum::proto::TermHistory) {
+        let control: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(a.dir.join("control.json")).unwrap()).unwrap();
+        let term = control["term"].as_u64().unwrap();
+        let history =
+            crate::quorum::proto::TermHistory::from_json(&control["term_history"]).unwrap();
+        (term, history)
+    }
+
+    /// One reopen as in `reopened_tail_keeps_the_persisted_term_history_bounded`:
+    /// open (a new election), check the replay, cover what was acked (the
+    /// horizon advances with the next appends), append two rows.
+    fn reopen_cover_and_write(
+        addrs: &[String],
+        i: u64,
+        acked: &mut Vec<u64>,
+        watermark: &mut Option<u64>,
+    ) {
+        let tail = QuorumTail::open_with_config(cfg(addrs, 5000))
+            .unwrap_or_else(|e| panic!("open {i}: {e:#}"));
+        let replayed = tail.replay().unwrap();
+        let pending: Vec<u64> = replayed
+            .iter()
+            .find(|r| r.ident == ident())
+            .map(|t| {
+                let (frames, _) =
+                    crate::tail::drop_stale_frames(t.frames.clone(), t.sidecar_watermark);
+                frames.iter().map(|(s, _)| *s).collect()
+            })
+            .unwrap_or_default();
+        let expected: Vec<u64> = acked
+            .iter()
+            .copied()
+            .filter(|s| watermark.is_none_or(|w| *s > w))
+            .collect();
+        assert_eq!(pending, expected, "replay after reopen {i}");
+        if let Some(&last) = acked.last() {
+            tail.record_watermark(&ident(), last).unwrap();
+            tail.truncate(&ident(), last).unwrap();
+            *watermark = Some(last);
+        }
+        for v in 0..2 {
+            let s = tail
+                .append(
+                    &ident(),
+                    TailOpKind::Append,
+                    &[batch(&[(2 * i + v) as i64])],
+                )
+                .unwrap();
+            acked.push(s);
+        }
+    }
+
+    // A rolling upgrade caught half-way, or done in the wrong order: two
+    // acceptors still run the build from before bounded term histories
+    // (no capability in their votes, histories matched by position). The
+    // new proposer then sends the legacy shape (nothing collapsed or
+    // pruned), so every open still elects a quorum and every acked write
+    // replays; the persisted histories keep one entry per term. Once the
+    // two are upgraded, bounding resumes. With bounding regardless of the
+    // capability, the legacy acceptors refuse the first pruned election
+    // and the tail cannot open.
+    #[test]
+    fn new_proposer_opens_the_tail_with_legacy_acceptors() {
+        const REOPENS: u64 = 12;
+        let mut acceptors: Vec<TestAcceptor> = (0..3)
+            .map(|i| spawn_acceptor_with(&temp_dir(&format!("mixed-{i}")), None, i, None, i < 2))
+            .collect();
+        let addrs: Vec<String> = acceptors.iter().map(|a| a.addr.clone()).collect();
+        let mut acked: Vec<u64> = Vec::new();
+        let mut watermark: Option<u64> = None;
+        for i in 0..REOPENS {
+            reopen_cover_and_write(&addrs, i, &mut acked, &mut watermark);
+        }
+        for a in &acceptors {
+            let (term, history) = persisted_history(a);
+            assert!(term >= REOPENS, "only {term} terms were elected");
+            assert!(
+                history.0.len() as u64 >= REOPENS,
+                "legacy shape: one entry per elected term, nothing pruned: {history:?}"
+            );
+        }
+        // Finish the upgrade: the next elections bound the history again.
+        for a in acceptors.iter_mut().take(2) {
+            a.kill();
+            a.legacy = false;
+            a.restart();
+        }
+        for i in REOPENS..REOPENS + 4 {
+            reopen_cover_and_write(&addrs, i, &mut acked, &mut watermark);
+        }
+        for a in &acceptors {
+            let (term, history) = persisted_history(a);
             assert!(
                 history.0.len() <= 4,
                 "after {term} terms the persisted history holds {} entries: {history:?}",
