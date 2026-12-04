@@ -139,9 +139,21 @@ jobs:
           done
 
   supply-chain:
-    name: cargo deny
+    # bans, licenses and sources depend only on the commit, so they gate the
+    # merge. advisories also depends on the RustSec database, which changes
+    # daily: a new advisory against main must not block unrelated PRs, so
+    # that leg reports (red in the checks list) without failing the
+    # workflow, the pattern cargo-deny's own CI example uses. main currently
+    # carries open advisories (see the PR that added this workflow); make the
+    # leg blocking once the lockfile is clean.
+    name: cargo deny ${{ matrix.checks }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        checks: [advisories, "bans licenses sources"]
+    continue-on-error: ${{ matrix.checks == 'advisories' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -151,9 +163,9 @@ jobs:
       - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-deny@0.20.2
-      - name: Advisories, licenses, bans and sources (icegres/deny.toml)
+      - name: cargo deny check ${{ matrix.checks }} (icegres/deny.toml)
         working-directory: icegres
-        run: cargo deny --locked check
+        run: cargo deny --locked check ${{ matrix.checks }}
 
   helm:
     name: helm lint + kubeconform
@@ -202,9 +214,15 @@ jobs:
       - name: Smoke-test the binaries and the non-root user
         run: |
           set -euo pipefail
-          docker run --rm icegres:ci --version
-          docker run --rm --entrypoint /usr/local/bin/icegresd icegres:ci --version
-          docker run --rm --entrypoint /usr/local/bin/icekeeperd icegres:ci --version
+          for bin in icegres icegresd icekeeperd; do
+            v=$(docker run --rm --entrypoint "/usr/local/bin/$bin" icegres:ci --version)
+            echo "$v"
+            # The stamp must name this clean checkout's commit, not "-dirty".
+            case "$v" in
+              *"${GITHUB_SHA::12} "*) ;;
+              *) echo "$bin --version does not stamp ${GITHUB_SHA::12} cleanly"; exit 1 ;;
+            esac
+          done
           user=$(docker image inspect icegres:ci --format '{{.Config.User}}')
           [ "$user" = "10001:10001" ] || { echo "image runs as '$user', expected 10001:10001"; exit 1; }
       # Same build, all layers from the cache: export the filesystem with the
@@ -225,7 +243,8 @@ jobs:
           set -euo pipefail
           sbom="$RUNNER_TEMP/image-export/sbom.spdx.json"
           test -s "$sbom"
-          n=$(jq '[.packages[] | select(any((.externalRefs // [])[]; (.referenceLocator // "") | startswith("pkg:cargo/")))] | length' "$sbom")
+          # BuildKit wraps the SPDX document in an in-toto statement.
+          n=$(jq '[.predicate.packages[] | select(any((.externalRefs // [])[]; (.referenceLocator // "") | startswith("pkg:cargo/")))] | length' "$sbom")
           echo "SBOM packages from Cargo: $n"
           [ "$n" -gt 100 ] || { echo "SBOM lists only $n cargo packages"; exit 1; }
           mkdir -p "$RUNNER_TEMP/attestations"

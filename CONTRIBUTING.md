@@ -56,7 +56,7 @@ before a merge:
 | clippy | `cargo clippy --release --locked --all-targets -- -D warnings`, with default features and again with `--no-default-features` |
 | cargo test | `cargo test --release --locked` (the live tests skip themselves: no stack here) |
 | vendored crate tests | `cargo test --release --locked --manifest-path vendor/<crate>/Cargo.toml --lib` for each crate under `icegres/vendor/` |
-| cargo deny | `cargo deny --locked check` (`icegres/deny.toml`) |
+| cargo deny | `cargo deny --locked check bans licenses sources` gates the merge. `cargo deny --locked check advisories` runs too and shows red on a finding, but does not block, because the RustSec database changes independently of the PR |
 | helm lint + kubeconform | `ICEGRES_HELM_REQUIRE=1 bash tests/helm.sh` from the repo root; a tool bootstrap failure fails the job instead of skipping |
 | docker build | `docker build .` with no push, a `--version` smoke test of the three binaries, and an SPDX SBOM plus provenance uploaded as the `icegres-image-attestations` artifact |
 
