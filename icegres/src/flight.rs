@@ -106,6 +106,7 @@ use crate::ops::BasicAuthVerifier;
 use crate::overwrite::{CommitConflict, ConstraintViolation, OverwriteEngine};
 use crate::plancache::{self, PlanCache, PlanKey};
 use crate::{dml, CatalogOpts};
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::sql::sqlparser;
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
@@ -429,15 +430,15 @@ struct Prepared {
     /// is safe regardless of whether `DoGet` executes the version-validated
     /// create-time plan or re-plans.
     schema: SchemaRef,
-    /// The PHYSICAL plan built at create time for the zero-params case,
-    /// consumed ONE-SHOT by the paired `DoGet` (ADBC's dbapi prepares every
-    /// statement, so create→execute→close is one query — planning once for
-    /// it is the pgwire-simple-statement semantic; see the plan-once notes
-    /// on [`FlightSqlServiceImpl::physical_plan`]). `None` for DML, for
-    /// statements that cannot physical-plan unbound (e.g. `$n`
-    /// placeholders), and for statements ineligible to pin at all
-    /// ([`StashedPlan`]'s soundness rules); DoGet then re-plans (via the
-    /// SQL-keyed cache in freshness mode).
+    /// The optimized logical plan built at create time for the zero-params
+    /// case, consumed ONE-SHOT by the paired `DoGet` (ADBC's dbapi prepares
+    /// every statement, so create→execute→close is one query — planning
+    /// once for it is the pgwire-simple-statement semantic; see
+    /// [`FlightPlanner::plan_for_schema`]). `None` for DML, for statements
+    /// that cannot plan unbound (e.g. `$n` placeholders), and for
+    /// statements ineligible to pin at all ([`StashedPlan`]'s soundness
+    /// rules); DoGet then re-plans (via the SQL-keyed cache in freshness
+    /// mode).
     plan: Option<StashedPlan>,
 }
 
@@ -608,29 +609,20 @@ struct FlightSqlServiceImpl {
     /// and tail tickets) are served — on the tail-api listener they are
     /// union reads over the same providers the pgwire listener uses.
     read_only: bool,
-    /// SQL-keyed reusable physical-plan cache — the same machinery, key
-    /// shape, and freshness/overlay eligibility rules as pgwire's
-    /// plancache.rs. Only ever populated in freshness mode (default mode's
-    /// `plan_cache_version` is `None`, so `analyze` rejects every table).
-    plans: PlanCache,
-    /// One-shot physical plans stashed by GetFlightInfo for the paired
-    /// DoGet (the double-planning fix): the ticket carries `{handle, sql}`
-    /// and DoGet consumes the stashed plan instead of re-planning; a miss
-    /// (TTL expiry, table-version mismatch, eviction, retry, restart)
-    /// degrades to a re-plan, never to an error.
-    stash: Mutex<HashMap<String, (StashOwner, StashedPlan)>>,
+    /// SQL-keyed plan cache plus the GetFlightInfo→DoGet plan stash.
+    planner: FlightPlanner,
 }
 
-/// A physical plan stashed for its paired one-shot DoGet. Only plans that
-/// satisfy the plan cache's eligibility rules (plancache::analyze — every
-/// scan a fresh, overlay-free `CachingTableProvider`; no volatile
-/// expressions; `plan_safe_to_cache`) are ever stashed, so default mode,
-/// overlay-bearing tables, and time-travel/volatile statements always
-/// re-plan at DoGet — an Iceberg physical plan pins the file list of the
-/// snapshot it was planned against, and executing it after those tables
-/// moved would serve a stale read.
+/// An optimized LOGICAL plan stashed for its paired one-shot DoGet. Only
+/// plans that satisfy the plan cache's eligibility rules (plancache::analyze
+/// — every scan a fresh, overlay-free `CachingTableProvider`; no volatile
+/// expressions) are ever stashed, so default mode, overlay-bearing tables,
+/// and time-travel/volatile statements always re-plan from SQL at DoGet.
+/// DoGet builds the physical plan — which pins the scanned snapshot's file
+/// list — only after re-validating every table's version, so it never
+/// serves a stale read, and never executes a physical plan twice.
 struct StashedPlan {
-    plan: Arc<dyn ExecutionPlan>,
+    plan: Arc<LogicalPlan>,
     created: Instant,
     /// Every table the plan scans, at the metadata version the plan was
     /// built against (plancache::analyze); re-validated when the plan is
@@ -642,7 +634,7 @@ struct StashedPlan {
 /// the principal that was authorized for it (`None` when auth is
 /// disabled). DoGet authorizes the ticket's SQL for the calling principal,
 /// so the stashed plan it runs must be THAT SQL's plan, stashed for THAT
-/// principal — see [`FlightSqlServiceImpl::take_stashed`].
+/// principal — see [`FlightPlanner::take_stashed`].
 #[derive(PartialEq, Eq)]
 struct StashOwner {
     sql: String,
@@ -688,17 +680,241 @@ impl StashedPlan {
     /// (`resolve` = [`plancache::current_version`] in production — the same
     /// validation a plan-cache hit performs). `None` = the caller re-plans
     /// (a miss, never an error).
-    fn take_if_valid_with(
-        self,
-        resolve: impl Fn(&str) -> Option<MetadataVersion>,
-    ) -> Option<Arc<dyn ExecutionPlan>> {
+    fn take_if_valid_with(self, resolve: impl Fn(&str) -> Option<MetadataVersion>) -> Option<Self> {
         (self.created.elapsed() < STASH_TTL
             && plancache::versions_current_with(&self.tables, resolve))
-        .then_some(self.plan)
+        .then_some(self)
     }
 
-    fn take_if_valid(self) -> Option<Arc<dyn ExecutionPlan>> {
+    fn take_if_valid(self) -> Option<Self> {
         self.take_if_valid_with(plancache::current_version)
+    }
+}
+
+fn planning_failed(e: impl std::fmt::Display) -> Status {
+    Status::invalid_argument(format!("planning failed: {e}"))
+}
+
+/// Flight SQL's planning front: the SQL-keyed reusable logical-plan cache
+/// (the same machinery, key shape, and freshness/overlay eligibility rules
+/// as pgwire's plancache.rs — only ever populated in freshness mode, since
+/// default mode's `plan_cache_version` is `None` and `analyze` rejects every
+/// table) and the one-shot stash that hands GetFlightInfo's plan to the
+/// paired DoGet. Both hold optimized logical plans; every execution gets a
+/// physical plan of its own (plancache.rs module docs).
+struct FlightPlanner {
+    plans: PlanCache,
+    /// One-shot logical plans stashed by GetFlightInfo for the paired DoGet
+    /// (the double-planning fix): the ticket carries `{handle, sql}` and
+    /// DoGet consumes the stashed plan instead of re-planning the SQL; a
+    /// miss (TTL expiry, table-version mismatch, eviction, retry, restart)
+    /// degrades to a re-plan, never to an error. Each entry is bound to
+    /// its [`StashOwner`] (see [`FlightPlanner::take_stashed`]).
+    stash: Mutex<HashMap<String, (StashOwner, StashedPlan)>>,
+}
+
+impl FlightPlanner {
+    fn from_env() -> Self {
+        Self {
+            plans: PlanCache::from_env(),
+            stash: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Plan the checked statement to a ready-to-execute PHYSICAL plan via
+    /// ONE `SessionState` snapshot, consulting the SQL-keyed plan cache
+    /// first and feeding it on an eligible miss (identical rules to pgwire's
+    /// plancache.rs: freshness mode only, versions validated before AND
+    /// after planning, overlay-bearing/volatile/table-less shapes excluded).
+    /// A miss plans the AST [`FlightSqlServiceImpl::check_sql`] gated
+    /// (`statement_to_plan`), never the text again. `stage` names the
+    /// `ICEGRES_QUERY_TIMING` record for the miss path; a hit records
+    /// `plan_cache_hit`. The DoGet/execution path.
+    async fn physical_plan(
+        &self,
+        ctx: &SessionContext,
+        checked: &CheckedSql,
+        stage: &'static str,
+    ) -> Result<Arc<dyn ExecutionPlan>, Status> {
+        let timing = crate::timing::enabled();
+        let t = timing.then(Instant::now);
+        let state = ctx.state();
+        // Keyed by the text: one string always parses (Postgres dialect) to
+        // one AST, so the cached plan is this checked AST's plan.
+        let key = PlanKey::from_state(&state, checked.sql.clone());
+        if let Some((logical, tables)) = self.plans.lookup(&key) {
+            let plan = plancache::physical_plan(&state, &logical)
+                .await
+                .map_err(planning_failed)?;
+            // A commit racing physical planning re-plans from the statement below.
+            if plancache::versions_current(&tables) {
+                if let Some(t) = t {
+                    crate::timing::record("plan_cache_hit", t.elapsed());
+                }
+                return Ok(plan);
+            }
+        }
+        let logical = state
+            .statement_to_plan(checked.df_statement()?)
+            .await
+            .map_err(planning_failed)?;
+        // Cacheability + versions BEFORE planning further …
+        let tables_before = plancache::analyze(&logical);
+        let optimized = state.optimize(&logical).map_err(planning_failed)?;
+        let plan = plancache::physical_plan(&state, &optimized)
+            .await
+            .map_err(planning_failed)?;
+        // … and UNCHANGED after (a write/refresh racing the planning window
+        // skips caching) — the same soundness dance as PlanCacheHook::run.
+        if self.plans.is_enabled() {
+            if let Ok(tables) = tables_before {
+                if plancache::versions_current(&tables) && !tables.is_empty() {
+                    self.plans.insert(key, Arc::new(optimized), tables);
+                }
+            }
+        }
+        if let Some(t) = t {
+            crate::timing::record(stage, t.elapsed());
+        }
+        Ok(plan)
+    }
+
+    /// The GetFlightInfo/prepared-create planning pass: the statement's
+    /// result schema, plus its optimized logical plan (as a ready
+    /// [`StashedPlan`]) when — and only when — it is sound to pin for the
+    /// paired DoGet (plancache eligibility: freshness mode, every scan a
+    /// fresh overlay-free `CachingTableProvider`, no volatile expressions,
+    /// versions unchanged across planning). No physical planning happens
+    /// here: the schema comes from the logical plan (a SELECT's result
+    /// schema does not depend on the data snapshot) and DoGet builds the
+    /// physical plan it executes. Ineligible statements (default mode,
+    /// overlay-bearing tables, time-travel/volatile shapes) get no stash
+    /// entry and DoGet re-plans them, which is where default mode's per-scan
+    /// catalog check lives.
+    async fn plan_for_schema(
+        &self,
+        ctx: &SessionContext,
+        checked: &CheckedSql,
+    ) -> Result<(SchemaRef, Option<StashedPlan>), Status> {
+        let timing = crate::timing::enabled();
+        let t = timing.then(Instant::now);
+        let state = ctx.state();
+        let key = PlanKey::from_state(&state, checked.sql.clone());
+        if let Some((plan, tables)) = self.plans.lookup(&key) {
+            if let Some(t) = t {
+                crate::timing::record("plan_cache_hit", t.elapsed());
+            }
+            let schema: SchemaRef = Arc::new(plan.schema().as_arrow().clone());
+            let pinned = StashedPlan {
+                plan,
+                created: Instant::now(),
+                tables,
+            };
+            return Ok((schema, Some(pinned)));
+        }
+        // The outer RPC already owns admission, including cache hits. Plan
+        // the gated AST, never the text again.
+        let logical = state
+            .statement_to_plan(checked.df_statement()?)
+            .await
+            .map_err(planning_failed)?;
+        let Ok(tables) = plancache::analyze(&logical) else {
+            let schema: SchemaRef = Arc::new(logical.schema().as_arrow().clone());
+            if let Some(t) = t {
+                crate::timing::record("flight_info_plan", t.elapsed());
+            }
+            return Ok((schema, None));
+        };
+        let optimized = Arc::new(state.optimize(&logical).map_err(planning_failed)?);
+        // Versions must be UNCHANGED across planning (a racing write/refresh
+        // skips caching AND pinning) — the same soundness dance as
+        // PlanCacheHook::run.
+        let pin = plancache::versions_current(&tables);
+        if pin && self.plans.is_enabled() && !tables.is_empty() {
+            // Table-less plans are pinnable (nothing to go stale) but,
+            // exactly like pgwire, not worth an LRU slot.
+            self.plans.insert(key, optimized.clone(), tables.clone());
+        }
+        if let Some(t) = t {
+            crate::timing::record("flight_info_plan", t.elapsed());
+        }
+        let schema: SchemaRef = Arc::new(optimized.schema().as_arrow().clone());
+        Ok((
+            schema,
+            pin.then(|| StashedPlan {
+                plan: optimized,
+                created: Instant::now(),
+                tables,
+            }),
+        ))
+    }
+
+    /// Stash a pin-eligible one-shot plan for its paired DoGet, bound to
+    /// `owner` (the SQL it was planned from + the authorized principal);
+    /// returns the ticket handle. Expired/overflow entries are pruned here
+    /// so abandoned GetFlightInfos cannot grow the map without bound.
+    fn stash_plan(&self, owner: StashOwner, entry: StashedPlan) -> String {
+        let handle = uuid::Uuid::new_v4().to_string();
+        let mut stash = self.stash.lock().expect("plan stash lock");
+        stash.retain(|_, (_, e)| e.created.elapsed() < STASH_TTL);
+        while stash.len() >= STASH_CAP {
+            let Some(oldest) = stash
+                .iter()
+                .min_by_key(|(_, (_, e))| e.created)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            stash.remove(&oldest);
+        }
+        stash.insert(handle.clone(), (owner, entry));
+        handle
+    }
+
+    /// Remove a stashed one-shot plan. `None` when the handle is unknown
+    /// (already consumed, evicted, or from another process) AND when it was
+    /// stashed for a different SQL text or a different principal. DoGet
+    /// authorizes the ticket's SQL, so running any other plan under that
+    /// authorization would serve whatever the handle's owner asked for. A
+    /// foreign handle is answered exactly like an unknown one (the caller's
+    /// own, authorized SQL is re-planned), so the reply never reveals that
+    /// the handle exists, and the entry stays in place for its owner's
+    /// DoGet. TTL and table versions are checked by [`Self::ticket_plan`].
+    fn take_stashed(&self, handle: &str, owner: &StashOwner) -> Option<StashedPlan> {
+        let mut stash = self.stash.lock().expect("plan stash lock");
+        match stash.get(handle) {
+            Some((bound, _)) if bound == owner => stash.remove(handle).map(|(_, e)| e),
+            _ => None,
+        }
+    }
+
+    /// The physical plan a DoGet executes: built from the `stashed` logical
+    /// plan when it is still valid (TTL and table versions, re-checked
+    /// after physical planning too), otherwise planned from the `checked`
+    /// statement through the plan cache.
+    async fn ticket_plan(
+        &self,
+        ctx: &SessionContext,
+        stashed: Option<StashedPlan>,
+        checked: &CheckedSql,
+    ) -> Result<Arc<dyn ExecutionPlan>, Status> {
+        if let Some(stashed) = stashed.and_then(StashedPlan::take_if_valid) {
+            let t = crate::timing::enabled().then(Instant::now);
+            let state = ctx.state();
+            let plan = plancache::physical_plan(&state, &stashed.plan)
+                .await
+                .map_err(planning_failed)?;
+            if plancache::versions_current(&stashed.tables) {
+                if let Some(t) = t {
+                    crate::timing::record("flight_doget_stash_hit", t.elapsed());
+                }
+                return Ok(plan);
+            }
+        }
+        // Miss (version mismatch/expired/evicted/retried/foreign ticket):
+        // re-plan — via the reusable SQL-keyed cache in freshness mode, from
+        // scratch otherwise.
+        self.physical_plan(ctx, checked, "flight_doget_plan").await
     }
 }
 
@@ -902,177 +1118,6 @@ impl FlightSqlServiceImpl {
             .execute_logical_plan(logical)
             .await
             .map_err(|e| Status::invalid_argument(format!("planning failed: {e}")))
-    }
-
-    /// Plan `sql` to a ready-to-execute PHYSICAL plan via ONE `SessionState`
-    /// snapshot, consulting the SQL-keyed reusable plan cache first and
-    /// feeding it on an eligible miss (identical rules to pgwire's
-    /// plancache.rs: freshness mode only, versions validated before AND
-    /// after physical planning, overlay-bearing/volatile/table-less shapes
-    /// excluded). `stage` names the `ICEGRES_QUERY_TIMING` record for the
-    /// miss path; a hit records `plan_cache_hit`. The DoGet/execution path.
-    async fn physical_plan(
-        &self,
-        checked: &CheckedSql,
-        stage: &'static str,
-    ) -> Result<Arc<dyn ExecutionPlan>, Status> {
-        let timing = crate::timing::enabled();
-        let t = timing.then(Instant::now);
-        let state = self.ctx.state();
-        // Keyed by the text: one string always parses (Postgres dialect) to
-        // one AST, so the cached plan is this checked AST's plan.
-        let key = PlanKey::from_state(&state, checked.sql.clone());
-        if let Some((plan, _schema, _tables)) = self.plans.lookup(&key) {
-            // Rebuild internal nodes so per-instance execution state starts
-            // fresh (plancache::reset_plan docs); leaf scans are reused.
-            let plan = plancache::reset_plan(plan)
-                .map_err(|e| Status::internal(format!("plan reset failed: {e}")))?;
-            if let Some(t) = t {
-                crate::timing::record("plan_cache_hit", t.elapsed());
-            }
-            return Ok(plan);
-        }
-        let logical = state
-            .statement_to_plan(checked.df_statement()?)
-            .await
-            .map_err(|e| Status::invalid_argument(format!("planning failed: {e}")))?;
-        // Cacheability + versions BEFORE physical planning …
-        let tables_before = plancache::analyze(&logical);
-        let plan = state
-            .create_physical_plan(&logical)
-            .await
-            .map_err(|e| Status::invalid_argument(format!("planning failed: {e}")))?;
-        // … and UNCHANGED after (a write/refresh racing the planning window
-        // skips caching) — the same soundness dance as PlanCacheHook::run.
-        if self.plans.is_enabled() {
-            if let Ok(tables) = tables_before {
-                if plancache::versions_current(&tables)
-                    && !tables.is_empty()
-                    && plancache::plan_safe_to_cache(&plan)
-                {
-                    self.plans.insert(key, plan.clone(), plan.schema(), tables);
-                }
-            }
-        }
-        if let Some(t) = t {
-            crate::timing::record(stage, t.elapsed());
-        }
-        Ok(plan)
-    }
-
-    /// The GetFlightInfo/prepared-create planning pass: the statement's
-    /// result schema, plus the physical plan (as a ready [`StashedPlan`])
-    /// when — and only when — it is sound to pin for the paired DoGet
-    /// (plancache eligibility: freshness mode, every scan a fresh
-    /// overlay-free `CachingTableProvider`, no volatile expressions,
-    /// versions unchanged across physical planning, `plan_safe_to_cache`).
-    /// Ineligible statements (default mode, overlay-bearing tables,
-    /// time-travel/volatile shapes) skip physical planning entirely — the
-    /// schema comes from the logical plan (a SELECT's result schema does
-    /// not depend on the data snapshot; the pre-P1 wire shape) and the
-    /// paired DoGet re-plans, which is where default mode's per-scan
-    /// catalog check lives.
-    async fn plan_for_schema(
-        &self,
-        checked: &CheckedSql,
-    ) -> Result<(SchemaRef, Option<StashedPlan>), Status> {
-        let timing = crate::timing::enabled();
-        let t = timing.then(Instant::now);
-        let state = self.ctx.state();
-        let key = PlanKey::from_state(&state, checked.sql.clone());
-        if let Some((plan, schema, tables)) = self.plans.lookup(&key) {
-            // No reset here: execution resets at DoGet, so the cache's Arc
-            // stays reusable.
-            if let Some(t) = t {
-                crate::timing::record("plan_cache_hit", t.elapsed());
-            }
-            let pinned = StashedPlan {
-                plan,
-                created: Instant::now(),
-                tables,
-            };
-            return Ok((schema, Some(pinned)));
-        }
-        // The outer RPC already owns admission, including cache hits.
-        let logical = state
-            .statement_to_plan(checked.df_statement()?)
-            .await
-            .map_err(|e| Status::invalid_argument(format!("planning failed: {e}")))?;
-        let Ok(tables) = plancache::analyze(&logical) else {
-            let schema: SchemaRef = Arc::new(logical.schema().as_arrow().clone());
-            if let Some(t) = t {
-                crate::timing::record("flight_info_plan", t.elapsed());
-            }
-            return Ok((schema, None));
-        };
-        let plan = state
-            .create_physical_plan(&logical)
-            .await
-            .map_err(|e| Status::invalid_argument(format!("planning failed: {e}")))?;
-        // Versions must be UNCHANGED across physical planning (a racing
-        // write/refresh skips caching AND pinning) — the same soundness
-        // dance as PlanCacheHook::run.
-        let pin = plancache::versions_current(&tables) && plancache::plan_safe_to_cache(&plan);
-        if pin && self.plans.is_enabled() && !tables.is_empty() {
-            // Table-less plans are pinnable (nothing to go stale) but,
-            // exactly like pgwire, not worth an LRU slot.
-            self.plans
-                .insert(key, plan.clone(), plan.schema(), tables.clone());
-        }
-        if let Some(t) = t {
-            crate::timing::record("flight_info_plan", t.elapsed());
-        }
-        let schema = plan.schema();
-        Ok((
-            schema,
-            pin.then(|| StashedPlan {
-                plan,
-                created: Instant::now(),
-                tables,
-            }),
-        ))
-    }
-
-    /// Stash a pin-eligible one-shot plan for its paired DoGet, bound to
-    /// `owner` (the SQL it was planned from + the authorized principal);
-    /// returns the ticket handle. Expired/overflow entries are pruned here
-    /// so abandoned GetFlightInfos cannot grow the map without bound.
-    fn stash_plan(&self, owner: StashOwner, entry: StashedPlan) -> String {
-        let handle = uuid::Uuid::new_v4().to_string();
-        let mut stash = self.stash.lock().expect("plan stash lock");
-        stash.retain(|_, (_, e)| e.created.elapsed() < STASH_TTL);
-        while stash.len() >= STASH_CAP {
-            let Some(oldest) = stash
-                .iter()
-                .min_by_key(|(_, (_, e))| e.created)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            stash.remove(&oldest);
-        }
-        stash.insert(handle.clone(), (owner, entry));
-        handle
-    }
-
-    /// Consume a stashed one-shot plan. `None` on miss, TTL expiry, a
-    /// table-version mismatch — the caller re-plans against fresh state —
-    /// AND when the handle was stashed for a different SQL text or a
-    /// different principal. DoGet authorizes the ticket's SQL, so running
-    /// any other plan under that authorization would serve whatever the
-    /// handle's owner asked for. A foreign handle is answered exactly like
-    /// an unknown one (the caller's own, authorized SQL is re-planned), so
-    /// the reply never reveals that the handle exists, and the entry stays
-    /// in place for its owner's DoGet.
-    fn take_stashed(&self, handle: &str, owner: &StashOwner) -> Option<Arc<dyn ExecutionPlan>> {
-        let entry = {
-            let mut stash = self.stash.lock().expect("plan stash lock");
-            match stash.get(handle) {
-                Some((bound, _)) if bound == owner => stash.remove(handle)?.1,
-                _ => return None,
-            }
-        };
-        entry.take_if_valid()
     }
 
     /// Execute without collecting the result, including diagnostic timing mode.
@@ -1548,22 +1593,24 @@ impl FlightSqlService for FlightSqlServiceImpl {
                         request.into_inner(),
                     )?));
                 }
-                // Plan ONCE — to the physical plan when it is sound to pin
-                // (freshness-mode eligible; versions re-validated at DoGet) — and
-                // hand DoGet the stashed result through the ticket, killing the
-                // historical double planning (bench/COMPARISON.md caveat 4). The
+                // Plan ONCE — to the optimized logical plan, stashed when it is
+                // sound to pin (freshness-mode eligible; versions re-validated at
+                // DoGet, which only adds physical planning) — and hand DoGet the
+                // stash handle through the ticket, killing the historical double
+                // planning (bench/COMPARISON.md caveat 4). The
                 // SQL rides in the ticket as the miss fallback (version mismatch/
                 // TTL/eviction/restart degrades to a re-plan); ineligible
                 // statements (default mode, overlays, volatile shapes) get a
                 // raw-SQL ticket so DoGet always re-plans them against fresh state.
-                let (schema, pinned) = self.plan_for_schema(&checked).await?;
+                let (schema, pinned) = self.planner.plan_for_schema(&self.ctx, &checked).await?;
                 let statement_handle = match pinned {
                     Some(entry) => {
                         let owner = StashOwner {
                             sql: checked.sql.clone(),
                             principal,
                         };
-                        encode_plan_ticket(&self.stash_plan(owner, entry), &checked.sql).into()
+                        encode_plan_ticket(&self.planner.stash_plan(owner, entry), &checked.sql)
+                            .into()
                     }
                     None => checked.sql.into_bytes().into(),
                 };
@@ -1603,25 +1650,21 @@ impl FlightSqlService for FlightSqlServiceImpl {
                 if let Some(stream) = self.dml_via_doget(&checked).await? {
                     return Ok(Response::new(stream));
                 }
-                // One-shot stash hit: execute the plan GetFlightInfo already built —
-                // only if it was stashed for THIS SQL and THIS principal, and after
-                // take_stashed re-validated every table's current version against
-                // the plan-time set.
-                let owner = StashOwner { sql, principal };
-                if let Some(plan) = handle.as_deref().and_then(|h| self.take_stashed(h, &owner)) {
-                    let timing = crate::timing::enabled();
-                    let t = timing.then(Instant::now);
-                    let plan = plancache::reset_plan(plan)
-                        .map_err(|e| Status::internal(format!("plan reset failed: {e}")))?;
-                    if let Some(t) = t {
-                        crate::timing::record("flight_doget_stash_hit", t.elapsed());
-                    }
-                    return Ok(Response::new(self.plan_to_stream(plan).await?));
-                }
-                // Miss (version mismatch/expired/evicted/retried/foreign ticket):
-                // re-plan — via the reusable SQL-keyed cache in freshness mode,
-                // from scratch otherwise.
-                let plan = self.physical_plan(&checked, "flight_doget_plan").await?;
+                // One-shot stash hit: physical-plan the logical plan GetFlightInfo
+                // already built — only if it was stashed for THIS SQL and THIS
+                // principal, and after every table's current version re-validated
+                // against the plan-time set; otherwise re-plan the checked statement.
+                let owner = StashOwner {
+                    sql: checked.sql.clone(),
+                    principal,
+                };
+                let stashed = handle
+                    .as_deref()
+                    .and_then(|h| self.planner.take_stashed(h, &owner));
+                let plan = self
+                    .planner
+                    .ticket_plan(&self.ctx, stashed, &checked)
+                    .await?;
                 Ok(Response::new(self.plan_to_stream(plan).await?))
             })
             .await?;
@@ -1667,7 +1710,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
                     // (freshness-mode eligible); otherwise DoGet re-plans against
                     // fresh state. A statement plan_for_schema cannot plan at all
                     // falls back to the upstream logical pass for the schema.
-                    match self.plan_for_schema(&checked).await {
+                    match self.planner.plan_for_schema(&self.ctx, &checked).await {
                         Ok((schema, pinned)) => (schema, pinned),
                         Err(_) => {
                             let df = self.plan(&checked).await?;
@@ -1797,7 +1840,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
                     let entry = prepared.get_mut(&handle).ok_or_else(|| {
                         Status::not_found(format!("unknown prepared statement {handle}"))
                     })?;
-                    // The create-time physical plan is consumed ONE-SHOT (a second
+                    // The create-time logical plan is consumed ONE-SHOT (a second
                     // execute of the same handle re-plans for a fresh snapshot).
                     (entry.sql.clone(), entry.params.clone(), entry.plan.take())
                 };
@@ -1832,12 +1875,10 @@ impl FlightSqlService for FlightSqlServiceImpl {
                     // (the double-planning fix) — only if every planned table is
                     // still at its plan-time version; a mismatch or TTL expiry
                     // re-plans instead.
-                    if let Some(plan) = stashed.and_then(StashedPlan::take_if_valid) {
-                        let plan = plancache::reset_plan(plan)
-                            .map_err(|e| Status::internal(format!("plan reset failed: {e}")))?;
-                        return Ok(Response::new(self.plan_to_stream(plan).await?));
-                    }
-                    let plan = self.physical_plan(&checked, "flight_doget_plan").await?;
+                    let plan = self
+                        .planner
+                        .ticket_plan(&self.ctx, stashed, &checked)
+                        .await?;
                     return Ok(Response::new(self.plan_to_stream(plan).await?));
                 } else if checked.single_dml()?.is_some() {
                     return Err(Status::unimplemented(
@@ -2521,8 +2562,7 @@ pub async fn spawn_tail_api(
             .then(|| Admission::new(active, queued))
             .transpose()?,
         subscription_limiter: subscription_limiter()?,
-        plans: PlanCache::from_env(),
-        stash: Mutex::new(HashMap::new()),
+        planner: FlightPlanner::from_env(),
     };
     let addr: std::net::SocketAddr = format!("{host}:{port}")
         .parse()
@@ -2725,8 +2765,7 @@ pub async fn run(
             .map(|n| Admission::new(n, max_queued_rpcs))
             .transpose()?,
         subscription_limiter: subscription_limiter()?,
-        plans: PlanCache::from_env(),
-        stash: Mutex::new(HashMap::new()),
+        planner: FlightPlanner::from_env(),
     };
 
     let addr: std::net::SocketAddr = format!("{host}:{port}")
@@ -3626,12 +3665,15 @@ mod tests {
 
     #[test]
     fn stashed_plan_version_mismatch_forces_replan() {
-        use datafusion::physical_plan::empty::EmptyExec;
-        let schema = Arc::new(Schema::empty());
+        let plan = Arc::new(
+            datafusion::logical_expr::LogicalPlanBuilder::empty(false)
+                .build()
+                .unwrap(),
+        );
         let v1: MetadataVersion = (Some("v1".into()), Some(1));
         let v2: MetadataVersion = (Some("v2".into()), Some(2));
         let entry = |tables: Vec<(String, MetadataVersion)>, created: Instant| StashedPlan {
-            plan: Arc::new(EmptyExec::new(schema.clone())),
+            plan: plan.clone(),
             created,
             tables,
         };
@@ -3860,8 +3902,7 @@ mod tests {
             max_result_bytes: None,
             rpc_limiter: None,
             subscription_limiter: subscription_limiter().unwrap(),
-            plans: PlanCache::from_env(),
-            stash: Mutex::new(HashMap::new()),
+            planner: FlightPlanner::from_env(),
         })
     }
 
@@ -4062,7 +4103,7 @@ mod tests {
         let alice_sql = "SELECT 'alice-only' AS v";
         let info = alice.execute(alice_sql.into(), None).await.unwrap();
         let (alice_ticket, handle) = stash_handle(&info);
-        let stashed = || svc.stash.lock().unwrap().contains_key(&handle);
+        let stashed = || svc.planner.stash.lock().unwrap().contains_key(&handle);
         assert!(stashed());
 
         // Bob, harmless SQL, Alice's handle: Bob's statement, not Alice's plan.

@@ -1,6 +1,6 @@
-//! Physical-plan cache for repeated simple-protocol SELECT shapes
-//! (registered only with `--freshness-ms > 0`), plus an opt-in
-//! materialized-**result** cache on top of it.
+//! Plan cache for repeated simple-protocol SELECT shapes (registered only
+//! with `--freshness-ms > 0`), plus an opt-in materialized-**result** cache
+//! on top of it.
 //!
 //! # Result cache (opt-in)
 //!
@@ -19,70 +19,83 @@
 //!
 //! # What upstream already caches (investigated, not duplicated)
 //!
-//! datafusion-postgres 0.15 caches exactly one thing: the **logical plan of
-//! an extended-protocol prepared statement** (`DfSessionService`'s
-//! `Statement = (String, Option<(sqlparser Statement, LogicalPlan)>)`,
-//! built once at Parse time). Every Execute still runs
+//! datafusion-postgres 0.15 caches exactly one thing: the **unoptimized
+//! logical plan of an extended-protocol prepared statement**
+//! (`DfSessionService`'s `Statement = (String, Option<(sqlparser Statement,
+//! LogicalPlan)>)`, built once at Parse time). Every Execute still runs
 //! `replace_params_with_values` → `optimize` → physical planning. The
 //! **simple protocol** (what psql/psycopg2 send by default) caches nothing:
 //! each statement pays pg-compat parse → `ctx.sql` (DataFusion parse +
 //! logical plan) → optimize + physical plan → execute. This module adds the
-//! missing layer — a bounded LRU from statement shape to the **physical
-//! plan** — for the simple protocol only. Extended-protocol executes are
-//! left to the upstream logical-plan cache: their bound parameter values
-//! are baked into the physical plan at optimize time, so a physical plan
-//! cannot be soundly reused across different parameter values (see below).
+//! missing layer for the simple protocol — a bounded LRU from statement
+//! shape to the **optimized logical plan** — so a hit skips SQL planning,
+//! analysis and the logical optimizer, and pays only physical planning.
+//!
+//! The extended protocol is not served here: a `QueryHook` answering
+//! `handle_extended_query` is not handed the portal, so it cannot honour
+//! the client's per-column result format (binary vs text) that upstream's
+//! `encode_dataframe` applies — answering with text rows to a driver that
+//! asked for binary would corrupt its results.
+//!
+//! # Why the logical plan, never the physical plan
+//!
+//! A DataFusion physical plan is NOT re-executable: nodes keep per-instance
+//! execution state. `RepartitionExec` consumes its channels on the first
+//! run; `HashJoinExec` memoizes its built side (and its memory reservation)
+//! and publishes a dynamic filter into the probe-side scan; `SortExec` with
+//! a fetch keeps its TopK dynamic filter, and aggregates keep theirs.
+//! Rebuilding the internal nodes with `with_new_children` does not reset all
+//! of it, and replaying such a plan returned wrong results (TPC-H Q20/Q21
+//! returned 0 rows from their second execution). So every execution —
+//! hit or miss, pgwire or Flight — gets a physical plan of its own, built
+//! from the cached optimized logical plan by the session's query planner
+//! ([`physical_plan`]), and no physical plan instance is ever executed
+//! twice.
 //!
 //! # Cache key and soundness
 //!
 //! Key: the statement's normalized SQL text (the parsed AST re-rendered, so
 //! whitespace/comment variants collapse) plus the session-relevant planning
-//! state — default catalog, default schema (search path), and time zone.
-//! Key and plan come from ONE `SessionState` snapshot per statement (the
-//! same snapshot both derives the key and plans on a miss), so a concurrent
-//! global `SET` can never poison an entry under a mismatched key.
-//! Value: the DataFusion physical plan. Physical plans are NOT universally
-//! re-executable (`RepartitionExec` consumes its per-instance channel state
-//! on first execution), so every hit rebuilds the plan's internal nodes via
-//! [`reset_plan`] — microseconds of allocation, reusing the leaf scans that
-//! hold the expensive plan-time pruning work.
+//! state — default catalog, default schema (search path), time zone, and
+//! the SQL-parser and logical-optimizer settings. Key and plan come from
+//! ONE `SessionState` snapshot per statement (the same snapshot both
+//! derives the key and plans on a miss), so a concurrent global `SET` can
+//! never poison an entry under a mismatched key. Execution-time settings
+//! (target partitions, batch size, ...) are not in the key: physical
+//! planning reads them from the current state on every execution.
 //!
-//! An Iceberg physical plan bakes in the exact data-file list of the
-//! snapshot it was planned against (manifest pruning happens at plan time).
-//! A hit is therefore only sound when every referenced table is provably at
-//! the same metadata version the plan scanned, **without a catalog round
-//! trip** (a per-hit catalog check would re-add the cost the freshness
-//! refresher just removed). That is why the cache is active only in
-//! freshness mode: each entry records `(table, metadata-version)` for every
-//! scanned table, and a hit requires each table's `CachingTableProvider` to
-//! be currently *fresh* at exactly that version
-//! ([`CachingTableProvider::plan_cache_version`]). Invalidation therefore
-//! rides the same paths as the freshness refresher — a foreign commit swaps
-//! the version on the next poll, a local write invalidates synchronously,
-//! and a DDL fence (`deregister_table`) removes the table from the
-//! freshness registry — any of which makes version validation fail and the
-//! entry lazily replaced. Consequently the same statement's literal values
-//! are part of the key too: plan-time file pruning makes a plan for
-//! `trip_id = 5` unsound for `trip_id = 6`, so only *repeated identical*
-//! statements hit.
+//! A hit is only sound when every referenced table is provably at the same
+//! metadata version the logical plan was built against (its schema, the
+//! provider handle it scans), **without a catalog round trip** (a per-hit
+//! catalog check would re-add the cost the freshness refresher just
+//! removed). That is why the cache is active only in freshness mode: each
+//! entry records `(table, metadata-version)` for every scanned table, and a
+//! hit requires each table's `CachingTableProvider` to be currently *fresh*
+//! at exactly that version ([`CachingTableProvider::plan_cache_version`]),
+//! both in the freshness registry and through the provider handle the
+//! cached plan itself holds. Invalidation therefore rides the same paths as
+//! the freshness refresher — a foreign commit swaps the version on the next
+//! poll, a local write invalidates synchronously, and a DDL fence
+//! (`deregister_table`) removes the table from the freshness registry — any
+//! of which makes version validation fail and the entry lazily replaced.
+//! The statement's literal values are part of the key too, so only
+//! *repeated identical* statements hit.
 //!
 //! Excluded from caching (the statement still executes normally, it just
 //! re-plans every time):
 //!
 //! * **Overlay-bearing tables** (`--write-buffer-ms > 0`): the buffered/
-//!   keyed overlay is per-scan state unioned into the plan at plan time — a
-//!   cached plan would bake a stale overlay in and serve vanished/duplicate
-//!   rows. The scope calls this the overlay trap; exclusion is the chosen
-//!   remedy ([`crate::cache::plan_cache_eligible`]).
+//!   keyed overlay is per-scan state; these tables keep the per-scan path
+//!   ([`crate::cache::plan_cache_eligible`]).
 //! * **Time-travel (`table@snapshot`), metadata (`table$type`), pg_catalog
 //!   and information_schema tables**: anything whose scan source is not a
 //!   [`CachingTableProvider`] — cheap and rare per the scope.
 //! * **Non-immutable expressions** (`now()`, `current_timestamp`,
 //!   `random()`, ...): `now()` and friends are const-folded to the
-//!   statement's own plan time during optimization, so replaying the plan
-//!   would replay a stale clock. Anything whose scalar-function volatility
-//!   is not `Immutable` (or a placeholder/config variable) opts the
-//!   statement out.
+//!   statement's own plan time during optimization, so replaying the
+//!   optimized plan would replay a stale clock. Anything whose
+//!   scalar-function volatility is not `Immutable` (or a placeholder/config
+//!   variable) opts the statement out.
 //! * **Table-less statements** (`select 1`, driver health probes): correct
 //!   to cache but pointless (planning them is microseconds) — skipped so
 //!   they don't churn the LRU.
@@ -96,6 +109,7 @@
 //! divergence timing.rs documents.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -135,19 +149,26 @@ use crate::timing;
 const DEFAULT_CAPACITY: usize = 256;
 
 /// Cache key: normalized statement text plus the session state that affects
-/// name resolution and planning. The session context is process-shared (one
-/// `SessionContext` serves every connection), so the key MUST be derived
-/// from the very [`SessionState`] snapshot that plans the statement — one
-/// snapshot per statement, taken once in [`PlanCacheHook::run`]. Deriving
-/// the key from a separate `ctx.state()` clone would race a concurrent
-/// global `SET` (e.g. `datafusion.catalog.default_schema`) between key
-/// derivation and planning, permanently filing a plan under a key that
-/// describes different planning state.
+/// name resolution and logical planning. The session context is
+/// process-shared (one `SessionContext` serves every connection), so the key
+/// MUST be derived from the very [`SessionState`] snapshot that plans the
+/// statement — one snapshot per statement, taken once in
+/// [`PlanCacheHook::run`]. Deriving the key from a separate `ctx.state()`
+/// clone would race a concurrent global `SET` (e.g.
+/// `datafusion.catalog.default_schema`) between key derivation and planning,
+/// permanently filing a plan under a key that describes different planning
+/// state.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct PlanKey {
     catalog: String,
     schema: String,
     timezone: String,
+    /// Fingerprint of the SQL-parser and logical-optimizer settings: the
+    /// cached artifact is an OPTIMIZED logical plan, so a `SET` of an
+    /// identifier-normalization or optimizer key must not hit an entry
+    /// planned under the previous value. Execution settings are not part of
+    /// the key — physical planning reads them from the current state.
+    planning: u64,
     sql: String,
 }
 
@@ -156,33 +177,34 @@ impl PlanKey {
     /// with (see the type docs for why they must not diverge).
     pub(crate) fn from_state(state: &SessionState, sql: String) -> Self {
         let options = state.config_options();
+        let mut planning = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}{:?}", options.sql_parser, options.optimizer).hash(&mut planning);
         Self {
             catalog: options.catalog.default_catalog.clone(),
             schema: options.catalog.default_schema.clone(),
             timezone: format!("{:?}", options.execution.time_zone),
+            planning: planning.finish(),
             sql,
         }
     }
 }
 
-/// A cache hit: the reusable plan, its schema, and the validated
+/// A cache hit: the optimized logical plan and the validated
 /// `(table, version)` set the hit was checked against.
-pub(crate) type CachedPlan = (
-    Arc<dyn ExecutionPlan>,
-    ArrowSchemaRef,
-    Vec<(String, MetadataVersion)>,
-);
+pub(crate) type CachedPlan = (Arc<LogicalPlan>, Vec<(String, MetadataVersion)>);
 
 struct Entry {
-    plan: Arc<dyn ExecutionPlan>,
-    schema: ArrowSchemaRef,
+    /// The OPTIMIZED logical plan. Never a physical plan: physical plans
+    /// carry per-execution state (see the module docs), so every execution
+    /// builds its own with [`physical_plan`].
+    plan: Arc<LogicalPlan>,
     /// Every table the plan scans, at the metadata version the plan was
     /// built against: `(freshness registry key, version)`.
     tables: Vec<(String, MetadataVersion)>,
     last_used: u64,
 }
 
-/// Bounded LRU of physical plans. Shared machinery: the pgwire
+/// Bounded LRU of optimized logical plans. Shared machinery: the pgwire
 /// [`PlanCacheHook`] and the Flight SQL endpoint (flight.rs) both key their
 /// reusable-plan caches on it, so the freshness/eligibility rules are
 /// enforced identically on both wire protocols.
@@ -229,41 +251,61 @@ impl PlanCache {
     /// re-plan re-inserts the fresh plan under the same key. A hit also
     /// returns the validated `(table, version)` set so callers that pin the
     /// plan elsewhere (the Flight ticket stash) can re-validate it later.
+    ///
+    /// The registry check proves each table's CURRENT provider is at the
+    /// recorded version; the plan itself holds provider handles from plan
+    /// time, so `providers_current` then checks those handles too (a table
+    /// replaced in the catalog since — a DDL fence, a re-registration —
+    /// leaves the plan holding a handle the registry no longer reaches).
     fn lookup_with(
         &self,
         key: &PlanKey,
         resolve: impl Fn(&str) -> Option<MetadataVersion>,
+        providers_current: impl Fn(&LogicalPlan, &[(String, MetadataVersion)]) -> bool,
     ) -> Option<CachedPlan> {
-        // M3: recover a poisoned lock instead of panicking — the cache is
-        // shared across every connection, and one panic under the lock
-        // must not turn every later SELECT into a panic. Worst case after
-        // an unwind mid-insert is a stale/missing entry, which the version
-        // validation below already treats as a miss.
-        let mut guard = crate::freshness::recover("plan cache", self.entries.lock());
-        let (map, clock) = &mut *guard;
-        let entry = map.get_mut(key)?;
-        if !versions_current_with(&entry.tables, &resolve) {
-            map.remove(key);
+        let (plan, tables) = {
+            // M3: recover a poisoned lock instead of panicking — the cache
+            // is shared across every connection, and one panic under the
+            // lock must not turn every later SELECT into a panic. Worst case
+            // after an unwind mid-insert is a stale/missing entry, which the
+            // version validation below already treats as a miss.
+            let mut guard = crate::freshness::recover("plan cache", self.entries.lock());
+            let (map, clock) = &mut *guard;
+            let entry = map.get_mut(key)?;
+            if !versions_current_with(&entry.tables, &resolve) {
+                map.remove(key);
+                return None;
+            }
+            *clock += 1;
+            entry.last_used = *clock;
+            (entry.plan.clone(), entry.tables.clone())
+        };
+        // The plan walk runs outside the lock (it is per-hit work every
+        // connection would otherwise serialize on).
+        if !providers_current(&plan, &tables) {
+            let mut guard = crate::freshness::recover("plan cache", self.entries.lock());
+            // Only drop the entry this lookup validated, never a newer one
+            // a concurrent miss just inserted under the same key.
+            if guard
+                .0
+                .get(key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.plan, &plan))
+            {
+                guard.0.remove(key);
+            }
             return None;
         }
-        *clock += 1;
-        entry.last_used = *clock;
-        Some((
-            entry.plan.clone(),
-            entry.schema.clone(),
-            entry.tables.clone(),
-        ))
+        Some((plan, tables))
     }
 
     pub(crate) fn lookup(&self, key: &PlanKey) -> Option<CachedPlan> {
-        self.lookup_with(key, current_version)
+        self.lookup_with(key, current_version, plan_providers_current)
     }
 
     pub(crate) fn insert(
         &self,
         key: PlanKey,
-        plan: Arc<dyn ExecutionPlan>,
-        schema: ArrowSchemaRef,
+        plan: Arc<LogicalPlan>,
         tables: Vec<(String, MetadataVersion)>,
     ) {
         // M3: see lookup_with — recover, never panic-cascade.
@@ -274,7 +316,6 @@ impl PlanCache {
             key,
             Entry {
                 plan,
-                schema,
                 tables,
                 last_used: *clock,
             },
@@ -294,8 +335,35 @@ impl PlanCache {
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.lock().expect("plan cache poisoned").0.len()
+    }
+}
+
+/// Physical-plan an OPTIMIZED logical plan for exactly one execution: the
+/// second half of `SessionState::create_physical_plan`, without re-running
+/// the logical optimizer the cached plan already went through. Every cache
+/// hit and every stashed Flight plan goes through here, so no physical plan
+/// instance is ever executed twice (module docs).
+pub(crate) async fn physical_plan(
+    state: &SessionState,
+    optimized: &LogicalPlan,
+) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+    state
+        .query_planner()
+        .create_physical_plan(optimized, state)
+        .await
+}
+
+/// True when every scan in `plan` reads a provider handle that is still
+/// fresh at the version `tables` records for it — the check that the
+/// providers baked into a cached logical plan are the live ones.
+fn plan_providers_current(plan: &LogicalPlan, tables: &[(String, MetadataVersion)]) -> bool {
+    match analyze(plan) {
+        Ok(found) => found
+            .iter()
+            .all(|pair| tables.iter().any(|recorded| recorded == pair)),
+        Err(_) => false,
     }
 }
 
@@ -748,29 +816,37 @@ impl PlanCacheHook {
         };
 
         // PLAN HIT: every referenced table is fresh at the planned version.
+        // The cached artifact is the optimized logical plan; this execution
+        // gets a physical plan of its own (module docs: physical plans are
+        // not re-executable).
         let lookup_started = Instant::now();
-        if let Some((plan, schema, tables)) = self.cache.lookup(&key) {
-            // Rebuild the plan's internal nodes so per-instance execution
-            // state starts fresh (see [`reset_plan`]) — the expensive leaf
-            // scans (pruned file lists) are reused as-is.
-            let plan = reset_plan(plan).map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-            metrics()
-                .plan_cache_hits_total
-                .fetch_add(1, Ordering::Relaxed);
-            if record_stages {
-                timing::record("plan_cache_hit", lookup_started.elapsed());
+        if let Some((logical, tables)) = self.cache.lookup(&key) {
+            let plan = physical_plan(&state, &logical)
+                .await
+                .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+            // The physical plan pinned the scanned snapshots just now: they
+            // must still be the versions the hit was validated against (a
+            // commit racing this window re-plans from SQL below instead).
+            if versions_current(&tables) {
+                metrics()
+                    .plan_cache_hits_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if record_stages {
+                    timing::record("plan_cache_hit", lookup_started.elapsed());
+                }
+                let schema = plan.schema();
+                let sink = make_sink(schema.clone(), tables);
+                return respond(
+                    plan,
+                    schema,
+                    state.task_ctx(),
+                    client,
+                    record_stages,
+                    total,
+                    sink,
+                )
+                .await;
             }
-            let sink = make_sink(schema.clone(), tables);
-            return respond(
-                plan,
-                schema,
-                state.task_ctx(),
-                client,
-                record_stages,
-                total,
-                sink,
-            )
-            .await;
         }
         metrics()
             .plan_cache_misses_total
@@ -778,7 +854,7 @@ impl PlanCacheHook {
 
         // MISS: run the default handler's pipeline (statement_timeout on the
         // planning phase, exactly like upstream do_query), then cache the
-        // physical plan if the statement shape is sound to replay.
+        // optimized logical plan if the statement shape is sound to replay.
         if record_stages {
             // Measure the stage-(b) pg-compat parse the wire handler already
             // paid (same approach as timing.rs, so before/after per-stage
@@ -804,11 +880,15 @@ impl PlanCacheHook {
             timing::record("plan_logical", t.elapsed());
         }
 
-        // Capture cacheability + versions BEFORE physical planning …
+        // Capture cacheability + versions BEFORE planning further …
         let tables_before = analyze(&logical);
         let t = Instant::now();
-        let plan = state
-            .create_physical_plan(&logical)
+        // `SessionState::create_physical_plan` split in its two halves, so
+        // the optimized logical plan can be kept.
+        let optimized = state
+            .optimize(&logical)
+            .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+        let plan = physical_plan(&state, &optimized)
             .await
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         if record_stages {
@@ -817,21 +897,19 @@ impl PlanCacheHook {
         let schema = plan.schema();
         let mut sink = None;
         if let Ok(tables) = tables_before {
-            // … and require them UNCHANGED after: the physical plan scanned
+            // … and require them UNCHANGED after: the plan was built against
             // the providers' cached snapshots, so `before == after == fresh`
-            // proves the entry's versions are the ones baked into the plan
-            // (a write or refresh racing the planning window skips caching).
+            // proves the entry's versions are the ones the plan describes (a
+            // write or refresh racing the planning window skips caching).
             // Table-less statements (`select 1`, health probes) are not
             // cached: planning them is already cheap and they would churn
             // the LRU and the hit/miss counters for no measurable win.
-            let unchanged = versions_current(&tables);
-            if unchanged && !tables.is_empty() && plan_safe_to_cache(&plan) {
+            if versions_current(&tables) && !tables.is_empty() {
                 // The result cache rides the same eligibility gate as the plan
                 // cache, so a streamed result is captured only when a re-plan
                 // would also have cached (and thus been version-invalidated).
                 sink = make_sink(schema.clone(), tables.clone());
-                self.cache
-                    .insert(key.clone(), plan.clone(), schema.clone(), tables);
+                self.cache.insert(key.clone(), Arc::new(optimized), tables);
             }
         }
         respond(
@@ -845,42 +923,6 @@ impl PlanCacheHook {
         )
         .await
     }
-}
-
-/// Rebuild every internal node of a physical plan via `with_new_children`
-/// so per-plan-instance execution state starts fresh. DataFusion physical
-/// plans are not universally re-executable: `RepartitionExec` (present in
-/// almost any multi-partition plan) builds its partition channels once per
-/// instance and CONSUMES them on first execution — executing the same
-/// instance again panics with "partition not used yet". Reconstructing the
-/// internal nodes (microseconds, no IO) gives each execution fresh state,
-/// while the LEAF nodes — the Iceberg/parquet scans holding the expensive
-/// plan-time manifest pruning and file lists — are reused as-is (they build
-/// fresh streams on every `execute` call).
-pub(crate) fn reset_plan(
-    plan: Arc<dyn ExecutionPlan>,
-) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-    let children = plan.children();
-    if children.is_empty() {
-        return Ok(plan);
-    }
-    let rebuilt = children
-        .into_iter()
-        .map(|child| reset_plan(Arc::clone(child)))
-        .collect::<datafusion::error::Result<Vec<_>>>()?;
-    plan.with_new_children(rebuilt)
-}
-
-/// Reject the rare node kinds whose execution state [`reset_plan`] cannot
-/// safely rebuild: recursive-CTE nodes share a work table ACROSS nodes of
-/// the same plan, so reconstructing them independently could tear that link.
-pub(crate) fn plan_safe_to_cache(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    if matches!(plan.name(), "RecursiveQueryExec" | "WorkTableExec") {
-        return false;
-    }
-    plan.children()
-        .iter()
-        .all(|child| plan_safe_to_cache(child))
 }
 
 /// Execute `plan` and encode rows for the wire. Streaming (identical shape
@@ -992,80 +1034,133 @@ mod tests {
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::MemTable;
-    use datafusion::physical_plan::empty::EmptyExec;
 
     fn key(sql: &str, schema: &str) -> PlanKey {
         PlanKey {
             catalog: "icegres".into(),
             schema: schema.into(),
             timezone: "utc".into(),
+            planning: 0,
             sql: sql.into(),
         }
     }
 
-    fn dummy_entry() -> (Arc<dyn ExecutionPlan>, ArrowSchemaRef) {
-        let schema: ArrowSchemaRef =
-            Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
-        (Arc::new(EmptyExec::new(schema.clone())), schema)
+    fn dummy_plan() -> Arc<LogicalPlan> {
+        Arc::new(
+            datafusion::logical_expr::LogicalPlanBuilder::empty(false)
+                .build()
+                .unwrap(),
+        )
+    }
+
+    /// Lookups in these unit tests validate versions through the injected
+    /// resolver only (the plans scan no table).
+    fn lookup(
+        cache: &PlanCache,
+        key: &PlanKey,
+        resolve: impl Fn(&str) -> Option<MetadataVersion>,
+    ) -> Option<CachedPlan> {
+        cache.lookup_with(key, resolve, |_, _| true)
     }
 
     #[test]
     fn hit_and_miss_on_statement_fingerprint_and_session_state() {
         let cache = PlanCache::new(8);
-        let (plan, schema) = dummy_entry();
         let version: MetadataVersion = (Some("v1".into()), Some(1));
         cache.insert(
             key("select * from t where id = 5", "demo"),
-            plan,
-            schema,
+            dummy_plan(),
             vec![("demo\u{1f}t".into(), version.clone())],
         );
         let resolve = |k: &str| (k == "demo\u{1f}t").then(|| version.clone());
         // Same fingerprint + same session state: hit.
-        assert!(cache
-            .lookup_with(&key("select * from t where id = 5", "demo"), resolve)
-            .is_some());
+        assert!(lookup(
+            &cache,
+            &key("select * from t where id = 5", "demo"),
+            resolve
+        )
+        .is_some());
         // Different literal (different fingerprint): miss.
-        assert!(cache
-            .lookup_with(&key("select * from t where id = 6", "demo"), resolve)
-            .is_none());
+        assert!(lookup(
+            &cache,
+            &key("select * from t where id = 6", "demo"),
+            resolve
+        )
+        .is_none());
         // Same SQL, different search path: miss (resolves other tables).
-        assert!(cache
-            .lookup_with(&key("select * from t where id = 5", "other"), resolve)
-            .is_none());
+        assert!(lookup(
+            &cache,
+            &key("select * from t where id = 5", "other"),
+            resolve
+        )
+        .is_none());
     }
 
     #[test]
     fn snapshot_bump_invalidates_and_evicts_the_entry() {
         let cache = PlanCache::new(8);
-        let (plan, schema) = dummy_entry();
         let v1: MetadataVersion = (Some("v1".into()), Some(1));
         let v2: MetadataVersion = (Some("v2".into()), Some(2));
         let k = key("select count(*) from t", "demo");
-        cache.insert(k.clone(), plan, schema, vec![("demo\u{1f}t".into(), v1)]);
+        cache.insert(k.clone(), dummy_plan(), vec![("demo\u{1f}t".into(), v1)]);
         // Table committed → current version moved to v2: entry invalid AND
         // removed, so the next miss re-inserts the fresh plan.
-        assert!(cache.lookup_with(&k, |_| Some(v2.clone())).is_none());
+        assert!(lookup(&cache, &k, |_| Some(v2.clone())).is_none());
         assert_eq!(cache.len(), 0);
         // Table dropped (deregistered from the freshness registry): miss.
-        let (plan, schema) = dummy_entry();
         let v1: MetadataVersion = (Some("v1".into()), Some(1));
-        cache.insert(k.clone(), plan, schema, vec![("demo\u{1f}t".into(), v1)]);
-        assert!(cache.lookup_with(&k, |_| None).is_none());
+        cache.insert(k.clone(), dummy_plan(), vec![("demo\u{1f}t".into(), v1)]);
+        assert!(lookup(&cache, &k, |_| None).is_none());
     }
 
     #[test]
     fn lru_stays_bounded_and_evicts_least_recently_used() {
         let cache = PlanCache::new(4);
         for i in 0..10 {
-            let (plan, schema) = dummy_entry();
-            cache.insert(key(&format!("select {i}"), "demo"), plan, schema, vec![]);
+            cache.insert(key(&format!("select {i}"), "demo"), dummy_plan(), vec![]);
         }
         assert_eq!(cache.len(), 4);
         // The four newest survive; older ones were evicted.
-        let hit = |sql: &str| cache.lookup_with(&key(sql, "demo"), |_| None).is_some();
+        let hit = |sql: &str| lookup(&cache, &key(sql, "demo"), |_| None).is_some();
         assert!(hit("select 9") && hit("select 6"));
         assert!(!hit("select 0") && !hit("select 5"));
+    }
+
+    #[test]
+    fn a_stale_provider_handle_in_the_plan_is_a_miss_and_drops_the_entry() {
+        let cache = PlanCache::new(8);
+        let v1: MetadataVersion = (Some("v1".into()), Some(1));
+        let k = key("select * from t", "demo");
+        cache.insert(
+            k.clone(),
+            dummy_plan(),
+            vec![("demo\u{1f}t".into(), v1.clone())],
+        );
+        // The registry still says v1, but the plan's own provider handle is
+        // no longer the live one: miss, and the entry is dropped.
+        assert!(cache
+            .lookup_with(&k, |_| Some(v1.clone()), |_, _| false)
+            .is_none());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn optimizer_and_parser_settings_are_part_of_the_key() {
+        let ctx = SessionContext::new();
+        let before = PlanKey::from_state(&ctx.state(), "select 1".into());
+        assert_eq!(before, PlanKey::from_state(&ctx.state(), "select 1".into()));
+        for set in [
+            "set datafusion.optimizer.prefer_hash_join = false",
+            "set datafusion.sql_parser.enable_ident_normalization = false",
+        ] {
+            let key_before = PlanKey::from_state(&ctx.state(), "select 1".into());
+            ctx.sql(set).await.unwrap().collect().await.unwrap();
+            assert_ne!(
+                key_before,
+                PlanKey::from_state(&ctx.state(), "select 1".into()),
+                "{set} must change the key"
+            );
+        }
     }
 
     fn result_schema() -> ArrowSchemaRef {
@@ -1255,10 +1350,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reset_plan_makes_a_cached_plan_re_executable() {
-        // A multi-partition aggregate contains RepartitionExec, whose
-        // channel state is consumed by the first execution — the exact
-        // shape a cached point-lookup/aggregate plan replays.
+    async fn a_cached_logical_plan_re_plans_for_every_execution() {
+        // A multi-partition aggregate (RepartitionExec: channels consumed by
+        // the first execution) and a recursive CTE (a work table shared
+        // across nodes): both are physical-plan state the cache must never
+        // replay. Optimizing once and physical-planning per execution — the
+        // hit path — returns the same rows every time.
         let ctx = SessionContext::new_with_config(
             datafusion::prelude::SessionConfig::new().with_target_partitions(4),
         );
@@ -1270,31 +1367,26 @@ mod tests {
         .unwrap();
         let table = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
         ctx.register_table("t", Arc::new(table)).unwrap();
-        let df = ctx
-            .sql("select id % 2 as k, count(*) from t group by k")
-            .await
-            .unwrap();
-        let (state, logical) = df.into_parts();
-        let plan = state.create_physical_plan(&logical).await.unwrap();
-        assert!(
-            format!(
-                "{}",
-                datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
-            )
-            .contains("RepartitionExec"),
-            "test plan must contain the stateful node under test"
-        );
-        assert!(plan_safe_to_cache(&plan));
-        // Execute the cached instance three times, resetting each time —
-        // without reset_plan the second execution panics ("partition not
-        // used yet").
-        for _ in 0..3 {
-            let fresh = reset_plan(plan.clone()).unwrap();
-            let batches = datafusion::physical_plan::collect(fresh, state.task_ctx())
-                .await
+        for (sql, expected) in [
+            ("select id % 2 as k, count(*) from t group by k", 2),
+            (
+                "with recursive r as (select max(id) as n from t \
+                 union all select n - 1 from r where n > 1) select n from r",
+                4,
+            ),
+        ] {
+            let state = ctx.state();
+            let optimized = state
+                .optimize(&state.create_logical_plan(sql).await.unwrap())
                 .unwrap();
-            let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-            assert_eq!(rows, 2);
+            for _ in 0..3 {
+                let plan = physical_plan(&state, &optimized).await.unwrap();
+                let batches = datafusion::physical_plan::collect(plan, state.task_ctx())
+                    .await
+                    .unwrap();
+                let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+                assert_eq!(rows, expected, "{sql}");
+            }
         }
     }
 }
