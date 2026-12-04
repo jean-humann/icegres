@@ -421,6 +421,12 @@ fn sql_is_read_only(sql: &str) -> bool {
 /// A prepared statement: the SQL text plus the last bound parameter rows
 /// (`DoPut(CommandPreparedStatementQuery)` replaces them on every bind).
 struct Prepared {
+    /// The principal that created the handle (`None` without auth). A handle
+    /// is a random UUID, but its secrecy is not an authorization boundary:
+    /// every later RPC on it must come from this principal.
+    owner: Option<String>,
+    /// Last create/bind/execute; the idle TTL counts from here.
+    last_used: Instant,
     sql: String,
     /// Bound parameter rows; each row is one `$1..$n` value set.
     params: Vec<Vec<ScalarValue>>,
@@ -440,6 +446,187 @@ struct Prepared {
     /// rules); DoGet then re-plans (via the SQL-keyed cache in freshness
     /// mode).
     plan: Option<StashedPlan>,
+}
+
+/// Bounds on the prepared-statement store (`--flight-prepared-idle-ttl-secs`,
+/// `--flight-max-prepared-per-principal`, `--flight-max-prepared`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreparedLimits {
+    /// A handle unused for this long is dropped (clients that never call
+    /// ClosePreparedStatement cannot grow the store forever).
+    pub idle_ttl: Duration,
+    /// Handles one principal may hold; creating one more evicts that
+    /// principal's least recently used handle (never another principal's).
+    pub per_principal: usize,
+    /// Handles the listener holds in total; when full (after dropping idle
+    /// handles) a create is refused with RESOURCE_EXHAUSTED rather than
+    /// evicting another principal's statement.
+    pub total: usize,
+}
+
+impl Default for PreparedLimits {
+    fn default() -> Self {
+        Self {
+            idle_ttl: Duration::from_secs(15 * 60),
+            per_principal: 256,
+            total: 4096,
+        }
+    }
+}
+
+impl PreparedLimits {
+    /// Validated limits from the flag/env values (seconds, counts).
+    pub fn new(idle_ttl_secs: u64, per_principal: usize, total: usize) -> Result<Self> {
+        anyhow::ensure!(
+            idle_ttl_secs > 0,
+            "the prepared-statement idle TTL must be at least 1 second"
+        );
+        anyhow::ensure!(
+            per_principal > 0 && total > 0,
+            "prepared-statement caps must be at least 1"
+        );
+        anyhow::ensure!(
+            per_principal <= total,
+            "the per-principal prepared-statement cap ({per_principal}) exceeds the \
+             listener-wide cap ({total})"
+        );
+        Ok(Self {
+            idle_ttl: Duration::from_secs(idle_ttl_secs),
+            per_principal,
+            total,
+        })
+    }
+
+    /// From the `ICEGRES_FLIGHT_*PREPARED*` environment (the tail-API
+    /// listener has no flags of its own).
+    fn from_env() -> Result<Self> {
+        let d = Self::default();
+        Self::new(
+            env_u64(
+                "ICEGRES_FLIGHT_PREPARED_IDLE_TTL_SECS",
+                d.idle_ttl.as_secs(),
+            )?,
+            usize::try_from(env_u64(
+                "ICEGRES_FLIGHT_MAX_PREPARED_PER_PRINCIPAL",
+                d.per_principal as u64,
+            )?)?,
+            usize::try_from(env_u64("ICEGRES_FLIGHT_MAX_PREPARED", d.total as u64)?)?,
+        )
+    }
+}
+
+/// The prepared statements of one listener, each bound to its creator.
+///
+/// A caller other than the owner gets exactly the answer an unknown handle
+/// gets (NOT_FOUND, same message; Close is a no-op) and the entry is left
+/// untouched — neither its idle clock, its bound parameters nor its
+/// one-shot plan — so a leaked or guessed handle reveals nothing and
+/// disturbs nothing. (Ownership, TTL and LRU bounds were first proposed in
+/// the closed `codex/harden-runtime-boundaries` branch; this keeps its
+/// shape with an idle TTL, a per-principal cap and a refusing global cap.)
+struct PreparedStore {
+    entries: HashMap<String, Prepared>,
+    limits: PreparedLimits,
+}
+
+fn unknown_prepared(handle: &str) -> Status {
+    Status::not_found(format!("unknown prepared statement {handle}"))
+}
+
+impl PreparedStore {
+    fn new(limits: PreparedLimits) -> Self {
+        Self {
+            entries: HashMap::new(),
+            limits,
+        }
+    }
+
+    fn expired(&self, entry: &Prepared, now: Instant) -> bool {
+        now.saturating_duration_since(entry.last_used) >= self.limits.idle_ttl
+    }
+
+    /// Store a new statement for `entry.owner`, making room first: idle
+    /// handles go, then the owner's own least recently used ones down to
+    /// the per-principal cap; a listener still full refuses.
+    fn insert(&mut self, handle: String, mut entry: Prepared) -> Result<(), Status> {
+        let now = Instant::now();
+        let ttl = self.limits.idle_ttl;
+        self.entries
+            .retain(|_, e| now.saturating_duration_since(e.last_used) < ttl);
+        let mut owned: Vec<(Instant, String)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.owner == entry.owner)
+            .map(|(h, e)| (e.last_used, h.clone()))
+            .collect();
+        if owned.len() >= self.limits.per_principal {
+            owned.sort();
+            let excess = owned.len() + 1 - self.limits.per_principal;
+            for (_, handle) in owned.into_iter().take(excess) {
+                self.entries.remove(&handle);
+            }
+        }
+        if self.entries.len() >= self.limits.total {
+            return Err(Status::resource_exhausted(format!(
+                "too many open prepared statements on this listener ({}); close unused ones",
+                self.limits.total
+            )));
+        }
+        entry.last_used = now;
+        self.entries.insert(handle, entry);
+        Ok(())
+    }
+
+    /// The caller's own live statement, its idle clock reset. A foreign,
+    /// unknown or idle-expired handle is NOT_FOUND; only an expired entry of
+    /// the caller's own is dropped here.
+    fn get_mut(
+        &mut self,
+        handle: &str,
+        principal: &Option<String>,
+    ) -> Result<&mut Prepared, Status> {
+        let now = Instant::now();
+        let state = match self.entries.get(handle) {
+            Some(e) if e.owner != *principal => None,
+            Some(e) => Some(self.expired(e, now)),
+            None => None,
+        };
+        match state {
+            Some(false) => {
+                let entry = self
+                    .entries
+                    .get_mut(handle)
+                    .ok_or_else(|| unknown_prepared(handle))?;
+                entry.last_used = now;
+                Ok(entry)
+            }
+            Some(true) => {
+                self.entries.remove(handle);
+                Err(unknown_prepared(handle))
+            }
+            None => Err(unknown_prepared(handle)),
+        }
+    }
+
+    /// Close: removes the caller's own statement; anything else is a no-op.
+    fn remove(&mut self, handle: &str, principal: &Option<String>) {
+        if self
+            .entries
+            .get(handle)
+            .is_some_and(|e| e.owner == *principal)
+        {
+            self.entries.remove(handle);
+        }
+    }
+
+    /// Read-only classification for the request budget, taken before the
+    /// caller is authenticated: it only picks a deadline, touches nothing,
+    /// and the RPC itself then enforces ownership.
+    fn peek_read_only(&self, handle: &str) -> bool {
+        self.entries
+            .get(handle)
+            .is_some_and(|e| sql_is_read_only(&e.sql))
+    }
 }
 
 /// Lifetime of a bearer token minted by a handshake. After this the client
@@ -595,7 +782,7 @@ struct FlightSqlServiceImpl {
     /// One permit per SQL/metadata operation, including writes and planning.
     rpc_limiter: Option<Arc<Admission>>,
     subscription_limiter: Arc<tokio::sync::Semaphore>,
-    prepared: Mutex<HashMap<String, Prepared>>,
+    prepared: Mutex<PreparedStore>,
     sql_info: SqlInfoData,
     /// Buffered-write overlay source. `Some` only on the tail-api listener
     /// inside `icegres serve --tail-api-port` (the buffering compute is the
@@ -1248,7 +1435,7 @@ impl FlightSqlServiceImpl {
                 self.prepared
                     .lock()
                     .ok()
-                    .and_then(|entries| entries.get(h).map(|entry| sql_is_read_only(&entry.sql)))
+                    .map(|store| store.peek_read_only(h))
             })
             .unwrap_or(false)
     }
@@ -1772,12 +1959,14 @@ impl FlightSqlService for FlightSqlServiceImpl {
                 self.prepared.lock().expect("prepared lock").insert(
                     handle.clone(),
                     Prepared {
+                        owner: principal,
+                        last_used: Instant::now(),
                         sql: checked.sql,
                         params: Vec::new(),
                         schema: schema_ref,
                         plan,
                     },
-                );
+                )?;
                 Ok(ActionCreatePreparedStatementResult {
                     prepared_statement_handle: handle.into_bytes().into(),
                     dataset_schema,
@@ -1792,10 +1981,15 @@ impl FlightSqlService for FlightSqlServiceImpl {
         query: ActionClosePreparedStatementRequest,
         request: Request<Action>,
     ) -> Result<(), Status> {
-        self.authorize(&request).await?;
+        let principal = self.authorize(&request).await?;
         let handle = String::from_utf8(query.prepared_statement_handle.to_vec())
             .map_err(|_| Status::invalid_argument("invalid prepared statement handle"))?;
-        self.prepared.lock().expect("prepared lock").remove(&handle);
+        // Only the owner's close removes it; otherwise a no-op, as for an
+        // unknown handle.
+        self.prepared
+            .lock()
+            .expect("prepared lock")
+            .remove(&handle, &principal);
         Ok(())
     }
 
@@ -1811,16 +2005,13 @@ impl FlightSqlService for FlightSqlServiceImpl {
         let _lease = lease;
         budget
             .run(async {
-                self.authorize(&request).await?;
+                let principal = self.authorize(&request).await?;
                 let handle = String::from_utf8(query.prepared_statement_handle.to_vec())
                     .map_err(|_| Status::invalid_argument("invalid prepared statement handle"))?;
                 let batches = decode_put_stream(request.into_inner()).await?;
                 let rows = batches_to_param_rows(&batches)?;
                 let mut prepared = self.prepared.lock().expect("prepared lock");
-                let entry = prepared.get_mut(&handle).ok_or_else(|| {
-                    Status::not_found(format!("unknown prepared statement {handle}"))
-                })?;
-                entry.params = rows;
+                prepared.get_mut(&handle, &principal)?.params = rows;
                 Ok(DoPutPreparedStatementResult {
                     prepared_statement_handle: Some(query.prepared_statement_handle),
                 })
@@ -1840,19 +2031,13 @@ impl FlightSqlService for FlightSqlServiceImpl {
         let _lease = lease;
         budget
             .run(async {
-                self.authorize(&request).await?;
+                let principal = self.authorize(&request).await?;
                 let handle = String::from_utf8(cmd.prepared_statement_handle.to_vec())
                     .map_err(|_| Status::invalid_argument("invalid prepared statement handle"))?;
                 // Answer from the schema captured at create time — no second plan pass.
                 let schema = {
-                    let prepared = self.prepared.lock().expect("prepared lock");
-                    prepared
-                        .get(&handle)
-                        .ok_or_else(|| {
-                            Status::not_found(format!("unknown prepared statement {handle}"))
-                        })?
-                        .schema
-                        .clone()
+                    let mut prepared = self.prepared.lock().expect("prepared lock");
+                    prepared.get_mut(&handle, &principal)?.schema.clone()
                 };
                 Ok(Response::new(Self::make_info(
                     &schema,
@@ -1883,9 +2068,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
                     .map_err(|_| Status::invalid_argument("invalid prepared statement handle"))?;
                 let (sql, params, stashed) = {
                     let mut prepared = self.prepared.lock().expect("prepared lock");
-                    let entry = prepared.get_mut(&handle).ok_or_else(|| {
-                        Status::not_found(format!("unknown prepared statement {handle}"))
-                    })?;
+                    let entry = prepared.get_mut(&handle, &principal)?;
                     // The create-time logical plan is consumed ONE-SHOT (a second
                     // execute of the same handle re-plans for a fresh snapshot).
                     (entry.sql.clone(), entry.params.clone(), entry.plan.take())
@@ -1972,14 +2155,8 @@ impl FlightSqlService for FlightSqlServiceImpl {
                 let handle = String::from_utf8(query.prepared_statement_handle.to_vec())
                     .map_err(|_| Status::invalid_argument("invalid prepared statement handle"))?;
                 let sql = {
-                    let prepared = self.prepared.lock().expect("prepared lock");
-                    prepared
-                        .get(&handle)
-                        .ok_or_else(|| {
-                            Status::not_found(format!("unknown prepared statement {handle}"))
-                        })?
-                        .sql
-                        .clone()
+                    let mut prepared = self.prepared.lock().expect("prepared lock");
+                    prepared.get_mut(&handle, &principal)?.sql.clone()
                 };
                 let checked = self.check_sql(&principal, &sql)?;
                 let batches = decode_put_stream(request.into_inner()).await?;
@@ -2578,6 +2755,7 @@ pub async fn spawn_tail_api(
     let result_bytes = env_u64("ICEGRES_FLIGHT_MAX_RESULT_BYTES", 0)?;
     let active = usize::try_from(env_u64("ICEGRES_FLIGHT_MAX_CONCURRENT_RPCS", 0)?)?;
     let queued = usize::try_from(env_u64("ICEGRES_FLIGHT_MAX_QUEUED_RPCS", 64)?)?;
+    let prepared_limits = PreparedLimits::from_env()?;
     let auth = load_basic_auth(&auth_file)?;
     let service = FlightSqlServiceImpl {
         ctx,
@@ -2586,7 +2764,7 @@ pub async fn spawn_tail_api(
         authorizer,
         default_namespace: DEFAULT_SCHEMA.to_string(),
         tokens: Mutex::new(HashMap::new()),
-        prepared: Mutex::new(HashMap::new()),
+        prepared: Mutex::new(PreparedStore::new(prepared_limits)),
         sql_info: build_sql_info(true),
         write_buffer: Some(buffer),
         read_only: true,
@@ -2681,6 +2859,9 @@ pub struct ListenerOpts {
     pub health_port: Option<u16>,
     /// Reject every write on this listener (`--read-only`).
     pub read_only: bool,
+    /// Prepared-statement idle TTL and caps (`--flight-prepared-idle-ttl-secs`,
+    /// `--flight-max-prepared-per-principal`, `--flight-max-prepared`).
+    pub prepared_limits: PreparedLimits,
 }
 
 /// Run the Flight SQL endpoint (blocks until SIGINT).
@@ -2705,6 +2886,7 @@ pub async fn run(
         max_queued_rpcs,
         health_port,
         read_only,
+        prepared_limits,
     } = listener_opts;
     let start = std::time::Instant::now();
     // Validate the CORS origin up front: it is inserted into response headers
@@ -2794,7 +2976,7 @@ pub async fn run(
         authorizer,
         default_namespace: DEFAULT_SCHEMA.to_string(),
         tokens: Mutex::new(HashMap::new()),
-        prepared: Mutex::new(HashMap::new()),
+        prepared: Mutex::new(PreparedStore::new(prepared_limits)),
         sql_info: build_sql_info(read_only),
         write_buffer: None,
         read_only,
@@ -3933,7 +4115,7 @@ mod tests {
             authorizer,
             default_namespace: DEFAULT_SCHEMA.to_string(),
             tokens: Mutex::new(HashMap::new()),
-            prepared: Mutex::new(HashMap::new()),
+            prepared: Mutex::new(PreparedStore::new(PreparedLimits::default())),
             sql_info: build_sql_info(read_only),
             write_buffer: None,
             read_only,
@@ -4313,6 +4495,332 @@ mod tests {
         assert!(schemas.contains(&"hidden".to_string()), "{schemas:?}");
         assert!(tables.contains(&"demo.secret".to_string()), "{tables:?}");
         assert!(tables.contains(&"hidden.t".to_string()), "{tables:?}");
+    }
+
+    // -----------------------------------------------------------------
+    // Prepared statements: owner binding, idle TTL, caps
+    // -----------------------------------------------------------------
+
+    /// `msg` with `user`'s per-RPC Basic credentials (password `pw`).
+    fn as_user<T>(msg: T, user: &str) -> Request<T> {
+        let mut request = Request::new(msg);
+        let creds = base64::engine::general_purpose::STANDARD.encode(format!("{user}:pw"));
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Basic {creds}").parse().unwrap());
+        request
+    }
+
+    /// Every prepared-statement RPC `user` can send for `handle`, on the raw
+    /// Flight client (the Flight SQL client hides handles): GetFlightInfo,
+    /// DoGet, DoPut bind, DoPut update and Close, each as its Status.
+    async fn prepared_rpcs_as(
+        channel: &Channel,
+        user: &str,
+        handle: &str,
+    ) -> Vec<(&'static str, Result<(), Status>)> {
+        use arrow_flight::flight_service_client::FlightServiceClient;
+        let mut raw = FlightServiceClient::new(channel.clone());
+        let query = CommandPreparedStatementQuery {
+            prepared_statement_handle: handle.to_string().into_bytes().into(),
+        };
+        let update = CommandPreparedStatementUpdate {
+            prepared_statement_handle: handle.to_string().into_bytes().into(),
+        };
+        let mut out = Vec::new();
+
+        let info = raw
+            .get_flight_info(as_user(
+                FlightDescriptor::new_cmd(query.as_any().encode_to_vec()),
+                user,
+            ))
+            .await
+            .map(|_| ());
+        out.push(("get_flight_info", info));
+
+        let ticket = Ticket {
+            ticket: query.as_any().encode_to_vec().into(),
+        };
+        let get = match raw.do_get(as_user(ticket, user)).await {
+            Ok(response) => {
+                let mut stream = response.into_inner();
+                let mut result = Ok(());
+                while let Some(next) = stream.next().await {
+                    if let Err(status) = next {
+                        result = Err(status);
+                        break;
+                    }
+                }
+                result
+            }
+            Err(status) => Err(status),
+        };
+        out.push(("do_get", get));
+
+        for (name, cmd) in [
+            ("bind", query.as_any().encode_to_vec()),
+            ("update", update.as_any().encode_to_vec()),
+        ] {
+            // What the Flight SQL client sends: the descriptor on an empty
+            // parameter schema message.
+            let data: Vec<arrow_flight::FlightData> = FlightDataEncoderBuilder::new()
+                .with_schema(Arc::new(Schema::empty()))
+                .with_flight_descriptor(Some(FlightDescriptor::new_cmd(cmd)))
+                .build(stream::iter(Vec::<Result<RecordBatch, FlightError>>::new()))
+                .try_collect()
+                .await
+                .unwrap();
+            let put = match raw.do_put(as_user(stream::iter(data), user)).await {
+                Ok(response) => {
+                    let mut stream = response.into_inner();
+                    let mut result = Ok(());
+                    while let Some(next) = stream.next().await {
+                        if let Err(status) = next {
+                            result = Err(status);
+                            break;
+                        }
+                    }
+                    result
+                }
+                Err(status) => Err(status),
+            };
+            out.push((name, put));
+        }
+
+        let close = ActionClosePreparedStatementRequest {
+            prepared_statement_handle: handle.to_string().into_bytes().into(),
+        };
+        let action = Action {
+            r#type: "ClosePreparedStatement".to_string(),
+            body: close.as_any().encode_to_vec().into(),
+        };
+        let closed = match raw.do_action(as_user(action, user)).await {
+            Ok(response) => {
+                let mut stream = response.into_inner();
+                let mut result = Ok(());
+                while let Some(next) = stream.next().await {
+                    if let Err(status) = next {
+                        result = Err(status);
+                        break;
+                    }
+                }
+                result
+            }
+            Err(status) => Err(status),
+        };
+        out.push(("close", closed));
+        out
+    }
+
+    /// The only handle in the listener's prepared store.
+    fn only_handle(svc: &FlightSqlServiceImpl) -> String {
+        let store = svc.prepared.lock().unwrap();
+        assert_eq!(store.entries.len(), 1);
+        store.entries.keys().next().unwrap().clone()
+    }
+
+    /// A prepared statement belongs to its creator: another principal's
+    /// get-info, execute, bind and update get the very error an unknown
+    /// handle gets, close is a no-op, and none of it touches the entry —
+    /// the owner then still executes and closes it.
+    #[tokio::test]
+    async fn prepared_statements_are_bound_to_their_creator() {
+        let ctx = wire_ctx(crate::context::session_config(Some(1)).unwrap());
+        let svc = wire_service(ctx, Some(Arc::new(TwoUsers)), None, false).await;
+        let channel = serve_in_process(svc.clone()).await;
+        let mut alice = client_as(&channel, Some("alice"));
+
+        let mut prepared = alice
+            .prepare("SELECT a FROM allowed".into(), None)
+            .await
+            .unwrap();
+        let handle = only_handle(&svc);
+        let snapshot = |svc: &FlightSqlServiceImpl| {
+            let store = svc.prepared.lock().unwrap();
+            let entry = store.entries.get(&handle).expect("entry still present");
+            (
+                entry.owner.clone(),
+                entry.last_used,
+                entry.params.len(),
+                entry.plan.is_some(),
+            )
+        };
+        let before = snapshot(&svc);
+        assert_eq!(before.0.as_deref(), Some("alice"));
+
+        let unknown = format!("unknown prepared statement {handle}");
+        for (rpc, result) in prepared_rpcs_as(&channel, "bob", &handle).await {
+            if rpc == "close" {
+                assert!(result.is_ok(), "close is a no-op: {result:?}");
+                continue;
+            }
+            let status = result.expect_err(rpc);
+            assert_eq!(status.code(), tonic::Code::NotFound, "{rpc}: {status:?}");
+            assert_eq!(
+                status.message(),
+                unknown,
+                "{rpc}: not the unknown-handle error"
+            );
+        }
+        assert_eq!(snapshot(&svc), before, "bob's calls touched alice's entry");
+
+        // A handle nobody created answers identically.
+        let other = uuid::Uuid::new_v4().to_string();
+        for (rpc, result) in prepared_rpcs_as(&channel, "bob", &other).await {
+            if rpc != "close" {
+                assert_eq!(
+                    result.expect_err(rpc).message(),
+                    format!("unknown prepared statement {other}")
+                );
+            }
+        }
+
+        // The owner still runs and closes it.
+        let info = prepared.execute().await.unwrap();
+        assert_eq!(
+            fetch(&mut alice, info).await.unwrap(),
+            vec!["1".to_string()]
+        );
+        prepared.close().await.unwrap();
+        assert!(svc.prepared.lock().unwrap().entries.is_empty());
+    }
+
+    /// An idle prepared statement expires: the owner's next call is
+    /// NOT_FOUND and the entry is gone; use keeps a statement alive.
+    #[tokio::test]
+    async fn prepared_statements_expire_when_idle() {
+        let ctx = wire_ctx(crate::context::session_config(Some(1)).unwrap());
+        let svc = wire_service(ctx, Some(Arc::new(TwoUsers)), None, false).await;
+        svc.prepared.lock().unwrap().limits.idle_ttl = Duration::from_secs(60);
+        let channel = serve_in_process(svc.clone()).await;
+        let mut alice = client_as(&channel, Some("alice"));
+        let mut prepared = alice
+            .prepare("SELECT a FROM allowed".into(), None)
+            .await
+            .unwrap();
+        let handle = only_handle(&svc);
+        let backdate = |by: Duration| {
+            let mut store = svc.prepared.lock().unwrap();
+            let entry = store.entries.get_mut(&handle).unwrap();
+            entry.last_used = Instant::now().checked_sub(by).unwrap();
+        };
+
+        // Idle for less than the TTL: still served, and the clock resets.
+        backdate(Duration::from_secs(59));
+        let info = prepared.execute().await.unwrap();
+        assert_eq!(
+            fetch(&mut alice, info).await.unwrap(),
+            vec!["1".to_string()]
+        );
+        assert!(
+            svc.prepared.lock().unwrap().entries[&handle]
+                .last_used
+                .elapsed()
+                < Duration::from_secs(30)
+        );
+
+        // Idle past the TTL: gone.
+        backdate(Duration::from_secs(61));
+        let (rpc, result) = prepared_rpcs_as(&channel, "alice", &handle)
+            .await
+            .into_iter()
+            .next()
+            .unwrap();
+        let status = result.expect_err(rpc);
+        assert_eq!(status.code(), tonic::Code::NotFound);
+        assert!(svc.prepared.lock().unwrap().entries.is_empty());
+    }
+
+    /// The listener-wide cap refuses a new statement with
+    /// RESOURCE_EXHAUSTED instead of evicting another principal's; a
+    /// principal at its own cap replaces its least recently used one.
+    #[tokio::test]
+    async fn prepared_statement_caps_are_enforced() {
+        let ctx = wire_ctx(crate::context::session_config(Some(1)).unwrap());
+        let svc = wire_service(ctx, Some(Arc::new(TwoUsers)), None, false).await;
+        svc.prepared.lock().unwrap().limits = PreparedLimits::new(60, 1, 1).unwrap();
+        let channel = serve_in_process(svc.clone()).await;
+        let mut alice = client_as(&channel, Some("alice"));
+        let mut bob = client_as(&channel, Some("bob"));
+
+        alice.prepare("SELECT 1".into(), None).await.unwrap();
+        let first = only_handle(&svc);
+        let err = bob.prepare("SELECT 2".into(), None).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("too many open prepared statements"),
+            "{err}"
+        );
+        assert_eq!(only_handle(&svc), first, "bob evicted alice's statement");
+
+        // Alice at her own cap: her new statement replaces her old one.
+        alice.prepare("SELECT 3".into(), None).await.unwrap();
+        let second = only_handle(&svc);
+        assert_ne!(second, first);
+        assert_eq!(
+            svc.prepared.lock().unwrap().entries[&second]
+                .owner
+                .as_deref(),
+            Some("alice")
+        );
+    }
+
+    fn dummy_prepared(owner: &str) -> Prepared {
+        Prepared {
+            owner: Some(owner.to_string()),
+            last_used: Instant::now(),
+            sql: "SELECT 1".to_string(),
+            params: Vec::new(),
+            schema: Arc::new(Schema::empty()),
+            plan: None,
+        }
+    }
+
+    #[test]
+    fn prepared_store_evicts_only_the_owners_least_recently_used() {
+        let mut store = PreparedStore::new(PreparedLimits::new(60, 2, 3).unwrap());
+        store.insert("a1".into(), dummy_prepared("alice")).unwrap();
+        store.insert("a2".into(), dummy_prepared("alice")).unwrap();
+        store.insert("b1".into(), dummy_prepared("bob")).unwrap();
+        // a2 is alice's least recently used.
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+        store.entries.get_mut("a1").unwrap().last_used = ago(1);
+        store.entries.get_mut("a2").unwrap().last_used = ago(2);
+        store.entries.get_mut("b1").unwrap().last_used = ago(30);
+        store.insert("a3".into(), dummy_prepared("alice")).unwrap();
+        let mut keys: Vec<_> = store.entries.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["a1", "a3", "b1"]);
+        // Full listener: carol is refused, nobody is evicted.
+        let err = store
+            .insert("c1".into(), dummy_prepared("carol"))
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(store.entries.len(), 3);
+        // Idle entries are dropped first, which makes room.
+        store.entries.get_mut("b1").unwrap().last_used = ago(61);
+        store.insert("c1".into(), dummy_prepared("carol")).unwrap();
+        assert!(!store.entries.contains_key("b1"));
+        // Foreign access is NOT_FOUND and leaves the entry alone.
+        let before = store.entries["c1"].last_used;
+        let bob = Some("bob".to_string());
+        assert_eq!(
+            store.get_mut("c1", &bob).err().unwrap().code(),
+            tonic::Code::NotFound
+        );
+        store.remove("c1", &bob);
+        assert_eq!(store.entries["c1"].last_used, before);
+    }
+
+    #[test]
+    fn prepared_limits_are_validated() {
+        assert!(PreparedLimits::new(0, 1, 1).is_err());
+        assert!(PreparedLimits::new(1, 0, 1).is_err());
+        assert!(PreparedLimits::new(1, 2, 1).is_err());
+        assert_eq!(
+            PreparedLimits::new(900, 256, 4096).unwrap(),
+            PreparedLimits::default()
+        );
     }
 }
 

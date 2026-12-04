@@ -520,6 +520,28 @@ enum Command {
         #[arg(long, env = "ICEGRES_FLIGHT_MAX_QUEUED_RPCS", default_value_t = 64)]
         flight_max_queued_rpcs: usize,
 
+        /// Drop a prepared statement unused for this many seconds (at least 1).
+        #[arg(
+            long,
+            env = "ICEGRES_FLIGHT_PREPARED_IDLE_TTL_SECS",
+            default_value_t = 900
+        )]
+        flight_prepared_idle_ttl_secs: u64,
+
+        /// Prepared statements one principal may hold; one more evicts that
+        /// principal's least recently used statement (at least 1).
+        #[arg(
+            long,
+            env = "ICEGRES_FLIGHT_MAX_PREPARED_PER_PRINCIPAL",
+            default_value_t = 256
+        )]
+        flight_max_prepared_per_principal: usize,
+
+        /// Prepared statements the listener holds in total; beyond it a create
+        /// is refused with RESOURCE_EXHAUSTED (at least 1).
+        #[arg(long, env = "ICEGRES_FLIGHT_MAX_PREPARED", default_value_t = 4096)]
+        flight_max_prepared: usize,
+
         /// Serve the HTTP liveness/metrics endpoint (`/health`, `/ready`,
         /// `/metrics`) on this port, as `icegres serve --health-port` does —
         /// so a standalone flight-serve is scrapeable (the Flight per-RPC
@@ -960,6 +982,9 @@ async fn main() -> Result<()> {
             flight_max_result_bytes,
             flight_max_concurrent_rpcs,
             flight_max_queued_rpcs,
+            flight_prepared_idle_ttl_secs,
+            flight_max_prepared_per_principal,
+            flight_max_prepared,
             flight_health_port,
             read_only,
         } => {
@@ -990,6 +1015,11 @@ async fn main() -> Result<()> {
                     max_queued_rpcs: flight_max_queued_rpcs,
                     health_port: flight_health_port,
                     read_only,
+                    prepared_limits: flight::PreparedLimits::new(
+                        flight_prepared_idle_ttl_secs,
+                        flight_max_prepared_per_principal,
+                        flight_max_prepared,
+                    )?,
                 },
             )
             .await
