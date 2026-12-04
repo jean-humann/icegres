@@ -71,16 +71,109 @@ pub(crate) struct TermLsn {
     pub lsn: u64,
 }
 
-/// The sequence of term switches this log has adopted, ordered by term and
-/// lsn (both strictly increase). NOTE: an acceptor's stored history is
+/// The sequence of term switches this log has adopted: terms strictly
+/// increase, lsns never decrease (a term that wrote nothing starts at the
+/// same lsn as its successor). NOTE: an acceptor's stored history is
 /// adopted IN FULL from the proposer and often extends BEYOND its local
 /// log, so the effective history/last_log_term must always be computed via
 /// [`up_to`](Self::up_to) with the local flush position — never from the
 /// raw last entry. (neon safekeeper.rs `TermHistory`.)
+///
+/// A history is read as a labelling of log positions: position `p` belongs
+/// to the term of the last entry with `lsn <= p`. Two logs hold the same
+/// bytes wherever their labels agree, so the divergence point the election
+/// computes is the first position whose label differs. A history may be
+/// BOUNDED (see [`bounded`](Self::bounded)): it then labels only the
+/// positions at or above its first entry.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct TermHistory(pub Vec<TermLsn>);
 
 impl TermHistory {
+    /// The bounded form of this history, which every elected proposer sends
+    /// and every acceptor stores. Two steps, each keeping the labelling
+    /// that elections still read:
+    ///
+    /// 1. **Collapse empty terms.** Of consecutive entries at the same lsn,
+    ///    only the last stays: the earlier ones label no position, and the
+    ///    one kept is the term the log's last record belongs to, so
+    ///    `last_log_term` and every divergence point are unchanged. This
+    ///    bounds the elections that write nothing (restarts of an idle
+    ///    server, re-elections after bare term bumps).
+    /// 2. **Prune below `floor`.** Entries before the last entry with
+    ///    `lsn < floor` go; that last entry stays and labels the floor.
+    ///
+    /// INVARIANT (what keeps pruning safe): `floor` is at or below an
+    /// effective horizon that a QUORUM of acceptors holds durably (the
+    /// proposer passes the quorum-th highest horizon of its voters, capped
+    /// by its own retained base). Each acceptor's effective horizon only
+    /// grows and any two quorums intersect, so the recovery base of every
+    /// later election (`max` of its voters' horizons), and every retained
+    /// base a proposer keeps afterwards, is at or above `floor`.
+    ///
+    /// Matching a bounded history (by term, see [`highest_common_term`])
+    /// gives the same divergence point as the full history whenever the
+    /// highest common term survives on both sides. That term is lost only
+    /// when one side holds a LATER entry below its floor; the full-history
+    /// divergence point then already lies below that floor, hence below the
+    /// proposer's base, and the bounded result is lower still. Either way
+    /// the proposer refuses to stream to that acceptor (`HsError::Behind`,
+    /// or `failed` in `open`), because the records it would need are gone.
+    /// So:
+    ///
+    /// * **fencing** is untouched: votes and term checks never read the
+    ///   history;
+    /// * **failover** picks the same donor (`last_log_term` survives step 1
+    ///   and the last entry is never pruned) and computes the same start
+    ///   for every acceptor it can still catch up;
+    /// * **exactly-once** holds: every acceptor is truncated at the same
+    ///   divergence point as before, so no acknowledged record is dropped
+    ///   and none is written twice.
+    ///
+    /// The result holds at most one entry per term that wrote records at or
+    /// above `floor`, plus one: bounded by the uncovered log, not by the
+    /// number of elections.
+    pub fn bounded(&self, floor: u64) -> TermHistory {
+        let mut out: Vec<TermLsn> = Vec::with_capacity(self.0.len());
+        for e in &self.0 {
+            if out.last().is_some_and(|prev| prev.lsn == e.lsn) {
+                out.pop();
+            }
+            out.push(*e);
+        }
+        if let Some(keep) = out.iter().rposition(|e| e.lsn < floor) {
+            out.drain(..keep);
+        }
+        TermHistory(out)
+    }
+
+    /// Reject histories whose terms do not strictly increase: the
+    /// term-aligned matching in [`highest_common_term`] relies on it. Every
+    /// proposer appends a term above the donor's last one, so every stored
+    /// history already satisfies this.
+    pub fn validate(&self) -> Result<()> {
+        for w in self.0.windows(2) {
+            if w[1].term <= w[0].term {
+                bail!(
+                    "term history is not ordered by term: [{}, {}] follows [{}, {}]",
+                    w[1].term,
+                    w[1].lsn,
+                    w[0].term,
+                    w[0].lsn
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Upper estimate of this history's share of a JSON message header:
+    /// `[term,lsn],` per entry.
+    pub fn header_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|e| 4 + e.term.to_string().len() + e.lsn.to_string().len())
+            .sum()
+    }
+
     /// Entries whose start lsn is `<= lsn` — the switches that have
     /// actually happened within a log flushed up to `lsn` (strictly-after
     /// switches dropped; neon safekeeper.rs:100-109).
@@ -125,8 +218,47 @@ impl TermHistory {
                 .ok_or_else(|| anyhow!("term_history lsn is not a u64"))?;
             out.push(TermLsn { term, lsn });
         }
-        Ok(TermHistory(out))
+        let out = TermHistory(out);
+        out.validate()?;
+        Ok(out)
     }
+}
+
+/// Indices `(in a, in b)` of the highest term both histories contain. The
+/// histories are matched by TERM, not by position, because a bounded
+/// history may start later than the one it is compared with (see
+/// [`TermHistory::bounded`]). Every history holding `(term, lsn)` descends
+/// from the history that term's proposer sent, so a shared term means the
+/// two logs agree on every position below it. A shared term with two
+/// different start lsns is corruption.
+pub(crate) fn highest_common_term(
+    a: &TermHistory,
+    b: &TermHistory,
+) -> Result<Option<(usize, usize)>> {
+    let (mut i, mut j) = (0, 0);
+    let mut best = None;
+    while i < a.0.len() && j < b.0.len() {
+        match a.0[i].term.cmp(&b.0[j].term) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                // Term histories are propagated by the proposer that owns
+                // the term, so a common term always has a common start lsn.
+                if a.0[i].lsn != b.0[j].lsn {
+                    bail!(
+                        "term histories disagree on the start of term {}: {} vs {}",
+                        a.0[i].term,
+                        a.0[i].lsn,
+                        b.0[j].lsn
+                    );
+                }
+                best = Some((i, j));
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    Ok(best)
 }
 
 /// Where the proposer's history and an acceptor's history diverge: the
@@ -134,7 +266,8 @@ impl TermHistory {
 /// extends to +infinity (it is the authority for its terms); the
 /// acceptor's ends at its flush position `sk_wal_end` — that asymmetry is
 /// the point. `None` = no common term at all (stream from the beginning).
-/// (Adapted from neon safekeeper.rs `TermHistory::find_highest_common_point`,
+/// Matching is by term (see [`highest_common_term`]) so bounded histories
+/// compare. (Adapted from neon safekeeper.rs `TermHistory::find_highest_common_point`,
 /// :115-167.)
 pub(crate) fn find_highest_common_point(
     prop_th: &TermHistory,
@@ -149,24 +282,7 @@ pub(crate) fn find_highest_common_point(
             );
         }
     }
-    let mut last_common_idx: Option<usize> = None;
-    for i in 0..prop_th.0.len().min(sk_th.0.len()) {
-        if prop_th.0[i].term != sk_th.0[i].term {
-            break;
-        }
-        // Term histories are propagated by the proposer that owns the term,
-        // so a common term always has a common start lsn.
-        if prop_th.0[i].lsn != sk_th.0[i].lsn {
-            bail!(
-                "term histories disagree on the start of term {}: {} vs {}",
-                prop_th.0[i].term,
-                prop_th.0[i].lsn,
-                sk_th.0[i].lsn
-            );
-        }
-        last_common_idx = Some(i);
-    }
-    let Some(i) = last_common_idx else {
+    let Some((i, j)) = highest_common_term(prop_th, sk_th)? else {
         return Ok(None);
     };
     // End of the common term: the start of the next entry, or the end of
@@ -179,11 +295,7 @@ pub(crate) fn find_highest_common_point(
         }));
     }
     let prop_end = prop_th.0[i + 1].lsn;
-    let sk_end = if i + 1 < sk_th.0.len() {
-        sk_th.0[i + 1].lsn
-    } else {
-        sk_wal_end
-    };
+    let sk_end = sk_th.0.get(j + 1).map_or(sk_wal_end, |e| e.lsn);
     Ok(Some(TermLsn {
         term: prop_th.0[i].term,
         lsn: prop_end.min(sk_end),
@@ -964,5 +1076,59 @@ mod tests {
         assert_eq!(h.last_log_term(30), 2);
         assert_eq!(h.last_log_term(31), 2);
         assert_eq!(TermHistory::default().last_log_term(10), 0);
+    }
+
+    #[test]
+    fn bounded_collapses_empty_terms_and_prunes_below_the_floor() {
+        // Terms 2 and 3 wrote nothing (same lsn as their successor).
+        let h = th(&[(1, 0), (2, 10), (3, 10), (4, 10), (5, 30), (6, 50)]);
+        let collapsed = h.bounded(0);
+        assert_eq!(collapsed, th(&[(1, 0), (4, 10), (5, 30), (6, 50)]));
+        for flush in [0, 9, 10, 29, 30, 49, 50, 99] {
+            assert_eq!(collapsed.last_log_term(flush), h.last_log_term(flush));
+        }
+        // The last entry below the floor stays and labels it.
+        assert_eq!(h.bounded(30), th(&[(4, 10), (5, 30), (6, 50)]));
+        assert_eq!(h.bounded(31), th(&[(5, 30), (6, 50)]));
+        assert_eq!(h.bounded(u64::MAX), th(&[(6, 50)]));
+        // The current term's entry is never dropped, even when empty.
+        assert_eq!(th(&[(1, 0), (2, 0)]).bounded(0), th(&[(2, 0)]));
+        assert_eq!(TermHistory::default().bounded(7), TermHistory::default());
+    }
+
+    #[test]
+    fn bounded_matching_gives_the_full_history_point() {
+        let full = th(&[(1, 0), (2, 10), (3, 20), (4, 20), (5, 40), (7, 60)]);
+        let bounded = full.bounded(25);
+        assert_eq!(bounded, th(&[(4, 20), (5, 40), (7, 60)]));
+        // An acceptor still holding the full history, one bounded at a
+        // lower floor, and one in its own term 6: same points either way.
+        for (sk, flush) in [
+            (th(&[(1, 0), (2, 10), (3, 20), (4, 20), (5, 40)]), 55),
+            (th(&[(2, 10), (4, 20), (5, 40)]), 45),
+            (th(&[(4, 20), (5, 40), (6, 50)]), 58),
+        ] {
+            assert_eq!(
+                find_highest_common_point(&bounded, &sk, flush).unwrap(),
+                find_highest_common_point(&full, &sk, flush).unwrap()
+            );
+        }
+        assert_eq!(
+            highest_common_term(&bounded, &th(&[(2, 10), (5, 40), (6, 50)])).unwrap(),
+            Some((1, 1))
+        );
+        // Disagreeing on a shared term's start still fails loudly.
+        assert!(highest_common_term(&bounded, &th(&[(4, 21)])).is_err());
+    }
+
+    #[test]
+    fn term_history_json_rejects_unordered_terms() {
+        let ok = serde_json::json!([[1, 0], [2, 0], [3, 10]]);
+        assert_eq!(
+            TermHistory::from_json(&ok).unwrap(),
+            th(&[(1, 0), (2, 0), (3, 10)])
+        );
+        assert!(TermHistory::from_json(&serde_json::json!([[2, 0], [2, 10]])).is_err());
+        assert!(TermHistory::from_json(&serde_json::json!([[3, 0], [2, 10]])).is_err());
     }
 }

@@ -1212,10 +1212,7 @@ async fn process_blocking<C: ControlStore + 'static, W: WalStore + 'static>(
         _ => None,
     };
     if let Some(history) = history {
-        let header_size = history.0.iter().try_fold(512usize, |n, entry| {
-            n.checked_add(4 + entry.term.to_string().len() + entry.lsn.to_string().len())
-                .context("term history header overflow")
-        })?;
+        let header_size = 512usize.saturating_add(history.header_bytes());
         anyhow::ensure!(
             header_size <= MAX_HEADER_BYTES,
             "term history exceeds the bounded response header"

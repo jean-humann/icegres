@@ -61,8 +61,8 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use tokio::sync::{watch, Notify};
 
 use super::proto::{
-    decode_records, CallTimedOut, Conn, Message, Record, TermHistory, TermLsn, MAX_MESSAGE_BYTES,
-    RECORD_FRAME, RECORD_WATERMARK, WRONG_CLUSTER_MARK,
+    decode_records, highest_common_term, CallTimedOut, Conn, Message, Record, TermHistory, TermLsn,
+    MAX_MESSAGE_BYTES, RECORD_FRAME, RECORD_WATERMARK, WRONG_CLUSTER_MARK,
 };
 
 /// Static membership: exactly 3 acceptors, quorum 2.
@@ -406,7 +406,8 @@ pub(crate) fn check_record_frame_len(frame_len: usize) -> Result<()> {
 /// Where to start streaming to one acceptor: the proposer-side mirror of
 /// `find_highest_common_point` (walproposer.c SendProposerElected,
 /// :1446-1526). `base` = the first byte the proposer retains — a fresh
-/// acceptor (empty history, empty log) joins there.
+/// acceptor (empty history, empty log) joins there. Histories are matched
+/// by term, so bounded histories compare (see `TermHistory::bounded`).
 pub(crate) fn compute_start(
     prop_th: &TermHistory,
     sk_th: &TermHistory,
@@ -414,37 +415,83 @@ pub(crate) fn compute_start(
     prop_term: u64,
     base: u64,
 ) -> Result<u64> {
-    let mut idx: Option<usize> = None;
-    for i in 0..prop_th.0.len().min(sk_th.0.len()) {
-        if prop_th.0[i].term != sk_th.0[i].term {
-            break;
-        }
-        if prop_th.0[i].lsn != sk_th.0[i].lsn {
-            bail!(
-                "term histories disagree on the start of term {}",
-                prop_th.0[i].term
-            );
-        }
-        idx = Some(i);
-    }
-    Ok(match idx {
+    Ok(match highest_common_term(prop_th, sk_th)? {
         None if sk_th.0.is_empty() && sk_flush == 0 => base,
         None => prop_th
             .0
             .first()
             .map(|e| e.lsn)
             .ok_or_else(|| anyhow!("proposer term history is empty"))?,
-        Some(i) if prop_th.0[i].term == prop_term => sk_flush,
-        Some(i) => {
+        Some((i, _)) if prop_th.0[i].term == prop_term => sk_flush,
+        Some((i, j)) => {
             let prop_end = prop_th.0[i + 1].lsn;
-            let sk_end = if i + 1 < sk_th.0.len() {
-                sk_th.0[i + 1].lsn
-            } else {
-                sk_flush
-            };
+            let sk_end = sk_th.0.get(j + 1).map_or(sk_flush, |e| e.lsn);
             prop_end.min(sk_end)
         }
     })
+}
+
+/// The highest horizon a QUORUM of `horizons` has reached (the QUORUM-th
+/// highest value), 0 when fewer than QUORUM are known. This is the floor
+/// below which a new term history may be pruned: every later election
+/// hears from at least one of these acceptors, so its recovery base is at
+/// least this high (see `TermHistory::bounded`).
+pub(crate) fn quorum_horizon(horizons: &[u64]) -> u64 {
+    if horizons.len() < QUORUM {
+        return 0;
+    }
+    let mut sorted = horizons.to_vec();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    sorted[QUORUM - 1]
+}
+
+/// The term history a newly elected `term` sends: `prev` (the donor's
+/// view, or ours on a re-election) plus `(term, term_start)`, bounded at
+/// `floor`. The caller guarantees `floor` is a quorum-held horizon at or
+/// below its own retained base; it is also capped at `term_start` so the
+/// new term's own entry is never the one labelling the floor alone.
+pub(crate) fn next_history(
+    prev: &TermHistory,
+    term: u64,
+    term_start: u64,
+    floor: u64,
+) -> Result<TermHistory> {
+    if let Some(last) = prev.0.last() {
+        if last.term >= term {
+            bail!(
+                "donor history already contains term {} >= {term}",
+                last.term
+            );
+        }
+    }
+    let mut history = prev.clone();
+    history.0.push(TermLsn {
+        term,
+        lsn: term_start,
+    });
+    Ok(history.bounded(floor.min(term_start)))
+}
+
+/// Whether two histories describe the same log up to the same flush
+/// position: after collapsing empty terms, they must agree entry for entry
+/// from the later of their two first terms on. Either side may be bounded
+/// at a different floor (the donor's stored history comes from an older
+/// election or from its own load-time bound), so the pruned prefix of one
+/// is not a difference. A history whose first term the other lacks is a
+/// difference.
+pub(crate) fn same_log_view(ours: &TermHistory, theirs: &TermHistory) -> bool {
+    let (a, b) = (ours.bounded(0), theirs.bounded(0));
+    let (Some(fa), Some(fb)) = (a.0.first(), b.0.first()) else {
+        return a.0.is_empty() && b.0.is_empty();
+    };
+    let from = fa.term.max(fb.term);
+    let (Some(ia), Some(ib)) = (
+        a.0.iter().position(|e| e.term == from),
+        b.0.iter().position(|e| e.term == from),
+    ) else {
+        return false;
+    };
+    a.0[ia..] == b.0[ib..]
 }
 
 /// The coverable prefix of the retained log: walk from the front while
@@ -744,20 +791,24 @@ impl Quorum {
         let recovered = decode_records(&rec_bytes, truncate_lsn)
             .context("the donor's recovered records do not decode")?;
         // 6. The new term history: the donor's (already truncated to its
-        // flush) + this term starting at the donor's end.
-        let mut history = votes[donor].as_ref().expect("donor voted").history.clone();
-        if let Some(last) = history.0.last() {
-            if last.term >= term {
-                bail!(
-                    "donor history already contains term {} >= {term}",
-                    last.term
-                );
-            }
-        }
-        history.0.push(TermLsn {
+        // flush) + this term starting at the donor's end, bounded at the
+        // horizon a quorum of the voters holds (never above our base
+        // `truncate_lsn`, the max of the same horizons). Without the bound
+        // the history grows by one entry per election until it no longer
+        // fits a message header and no proposer can be elected again.
+        let floor = quorum_horizon(
+            &votes
+                .iter()
+                .flatten()
+                .map(|v| v.horizon)
+                .collect::<Vec<_>>(),
+        );
+        let history = next_history(
+            &votes[donor].as_ref().expect("donor voted").history,
             term,
-            lsn: term_start_lsn,
-        });
+            term_start_lsn,
+            floor,
+        )?;
         // 7. Shared state seeded with the recovered suffix.
         let mut records: VecDeque<RecordMeta> = VecDeque::with_capacity(recovered.len());
         let mut last_wm: HashMap<String, (u64, u64)> = HashMap::new();
@@ -1489,6 +1540,7 @@ async fn reelect(shared: &Shared) -> Result<u64, ReelectError> {
     struct Vote {
         flush: u64,
         history: TermHistory,
+        horizon: u64,
     }
     let mut votes: Vec<Option<(usize, u64, u64)>> = Vec::new();
     let mut details: Vec<Option<Vote>> = (0..QUORUM_SIZE).map(|_| None).collect();
@@ -1504,6 +1556,7 @@ async fn reelect(shared: &Shared) -> Result<u64, ReelectError> {
                 flush_lsn,
                 last_log_term,
                 term_history,
+                horizon_lsn,
                 ..
             }) => {
                 if resp_term > term || !granted {
@@ -1515,6 +1568,7 @@ async fn reelect(shared: &Shared) -> Result<u64, ReelectError> {
                 details[i] = Some(Vote {
                     flush: flush_lsn,
                     history: term_history,
+                    horizon: horizon_lsn,
                 });
             }
             Ok(other) => {
@@ -1535,7 +1589,8 @@ async fn reelect(shared: &Shared) -> Result<u64, ReelectError> {
         )));
     }
     // 3. Donor + divergence safety: the donor's effective history must be
-    // EXACTLY ours truncated to its flush, and its flush must lie inside
+    // ours truncated to its flush (the same log view: either side may be
+    // bounded at a different floor), and its flush must lie inside
     // our retained log. Anything else means a competing proposer WROTE
     // records we do not hold — re-driving our LogBuf would fork the log,
     // so the fence stands and the tail poisons.
@@ -1550,7 +1605,7 @@ async fn reelect(shared: &Shared) -> Result<u64, ReelectError> {
         let log = shared.log.lock().expect("log lock");
         (log.base, log.head)
     };
-    if donor.history != old.history.up_to(donor.flush) {
+    if !same_log_view(&old.history.up_to(donor.flush), &donor.history) {
         return Err(ReelectError::Superseded(donor_llt.max(max_term)));
     }
     if donor.flush < base || donor.flush > head {
@@ -1562,11 +1617,19 @@ async fn reelect(shared: &Shared) -> Result<u64, ReelectError> {
     // 4. Adopt the new term. Peer flushes are zeroed: only new-term
     // handshakes may feed the commit rule from here on (a stale in-flight
     // ack must not witness a new-term commit).
-    let mut history = old.history.clone();
-    history.0.push(TermLsn {
-        term,
-        lsn: donor.flush,
-    });
+    // Bounded like in `open`: the floor is the horizon a quorum of these
+    // voters holds, capped by our own retained base so that every entry
+    // pruned lies below the base we stream from.
+    let floor = quorum_horizon(
+        &details
+            .iter()
+            .flatten()
+            .map(|v| v.horizon)
+            .collect::<Vec<_>>(),
+    )
+    .min(base);
+    let history =
+        next_history(&old.history, term, donor.flush, floor).map_err(ReelectError::Failed)?;
     {
         let mut el = shared.election.lock().expect("election lock");
         // FIX (C4/M1): expulsion is non-sticky across elections — every
@@ -1663,6 +1726,60 @@ mod tests {
         // Acceptor already in the new term (reconnect): resume at its flush.
         let sk = th(&[(1, 0), (2, 10), (5, 40)]);
         assert_eq!(compute_start(&prop, &sk, 77, 5, 0).unwrap(), 77);
+        // A bounded acceptor history matches by term, not by position.
+        let sk = th(&[(2, 10), (3, 30)]);
+        assert_eq!(compute_start(&prop, &sk, 50, 5, 0).unwrap(), 30);
+        let sk = th(&[(5, 40)]);
+        assert_eq!(compute_start(&prop, &sk, 77, 5, 0).unwrap(), 77);
+    }
+
+    #[test]
+    fn quorum_horizon_is_held_by_a_quorum() {
+        assert_eq!(quorum_horizon(&[]), 0);
+        assert_eq!(quorum_horizon(&[90]), 0);
+        assert_eq!(quorum_horizon(&[90, 40]), 40);
+        assert_eq!(quorum_horizon(&[10, 90, 40]), 40);
+        assert_eq!(quorum_horizon(&[90, 90, 0]), 90);
+    }
+
+    #[test]
+    fn next_history_bounds_and_refuses_stale_terms() {
+        let donor = th(&[(1, 0), (2, 10), (3, 10), (4, 30)]);
+        assert_eq!(
+            next_history(&donor, 5, 50, 0).unwrap(),
+            th(&[(1, 0), (3, 10), (4, 30), (5, 50)])
+        );
+        assert_eq!(
+            next_history(&donor, 5, 50, 40).unwrap(),
+            th(&[(4, 30), (5, 50)])
+        );
+        // The floor never passes the new term's start, and a term that
+        // wrote nothing (4) gives way to the new one.
+        assert_eq!(
+            next_history(&donor, 5, 30, 99).unwrap(),
+            th(&[(3, 10), (5, 30)])
+        );
+        assert!(next_history(&donor, 4, 50, 0).is_err());
+        assert_eq!(next_history(&th(&[]), 1, 0, 0).unwrap(), th(&[(1, 0)]));
+    }
+
+    #[test]
+    fn same_log_view_ignores_the_pruned_prefix_only() {
+        let ours = th(&[(1, 0), (2, 10), (3, 10), (4, 30)]);
+        assert!(same_log_view(&ours, &ours));
+        assert!(same_log_view(&ours, &th(&[(3, 10), (4, 30)])));
+        assert!(same_log_view(&th(&[(4, 30)]), &ours));
+        assert!(same_log_view(&th(&[]), &th(&[])));
+        // A term we never streamed, a missing term, or a moved start.
+        assert!(!same_log_view(&ours, &th(&[(3, 10), (4, 30), (6, 40)])));
+        assert!(!same_log_view(&ours, &th(&[(1, 0), (3, 10)])));
+        assert!(!same_log_view(&ours, &th(&[(3, 10), (4, 31)])));
+        assert!(!same_log_view(&ours, &th(&[])));
+        // Theirs starts at a term we do not have at all.
+        assert!(!same_log_view(
+            &th(&[(1, 0), (4, 30)]),
+            &th(&[(3, 20), (4, 30)])
+        ));
     }
 
     fn meta(start: u64, len: u64, kind: u8, key: &str, seq: u64) -> RecordMeta {
