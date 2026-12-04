@@ -1,0 +1,73 @@
+# Containerised variant of the local lakehouse stack (Postgres 16 + RustFS +
+# Lakekeeper), for CI and for machines without the source-built binaries.
+#
+#   ICEGRES_STACK=compose bash infra/scripts/up.sh     # start + bootstrap
+#   ICEGRES_STACK=compose bash infra/scripts/down.sh   # stop + drop state
+#
+# Same endpoints, credentials and databases as the source-built stack
+# (infra/README.md), so icegres/tests/e2e.sh and the other live suites run
+# unchanged. Every service uses the host network because the warehouse's
+# storage profile names http://127.0.0.1:9000: Lakekeeper (validating the
+# warehouse, signing requests) and icegres (reading data) must reach RustFS
+# at that same address. Linux only (Docker Desktop has no host networking).
+#
+# State is ephemeral: no volumes, `down` drops everything. Images are pinned by
+# digest; read a new digest with `docker buildx imagetools inspect <image:tag>`.
+name: icegres-stack
+
+services:
+  postgres:
+    image: docker.io/library/postgres:16.13-bookworm@sha256:472efd9a66f2b2f1a5aeb18b28de74332e6ef88c2b93a1a5d812fb6db67a5f60
+    network_mode: host
+    environment:
+      # Local dev parity: TCP auth is `trust` (infra/README.md), so the e2e
+      # suites' passwordless `postgres@127.0.0.1:5433` superuser URL works.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command: ["postgres", "-c", "port=5433", "-c", "listen_addresses=127.0.0.1"]
+    volumes:
+      - ./compose/pg-init.sql:/docker-entrypoint-initdb.d/10-lakekeeper.sql:ro
+    healthcheck:
+      # -d postgres: the init script runs before the server listens on TCP,
+      # so a passing check means the lakekeeper role and databases exist.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "5433", "-U", "postgres", "-d", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  rustfs:
+    image: docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    network_mode: host
+    environment:
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfssecret
+      RUSTFS_ADDRESS: 127.0.0.1:9000
+      RUSTFS_VOLUMES: /data
+      RUSTFS_CONSOLE_ENABLE: "false"
+
+  lakekeeper-migrate:
+    image: quay.io/lakekeeper/catalog:v0.13.1@sha256:4749ee267a4524502f9786e3f7eb8d34c8fe2a7b316d232bab80ca47563d7c68
+    network_mode: host
+    environment: &lakekeeper-env
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/lakekeeper
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/lakekeeper
+      LAKEKEEPER__PG_ENCRYPTION_KEY: lakekeeper-dev-encryption-key
+      LAKEKEEPER__LISTEN_PORT: "8181"
+      LAKEKEEPER__BIND_IP: 127.0.0.1
+      # The metrics server defaults to :9000, which RustFS owns.
+      LAKEKEEPER__METRICS__PORT: "9090"
+      RUST_LOG: info
+    command: ["migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.13.1@sha256:4749ee267a4524502f9786e3f7eb8d34c8fe2a7b316d232bab80ca47563d7c68
+    network_mode: host
+    environment: *lakekeeper-env
+    command: ["serve"]
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+      rustfs:
+        condition: service_started

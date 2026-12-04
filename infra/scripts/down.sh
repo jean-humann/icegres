@@ -5,6 +5,15 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# ICEGRES_STACK=compose: the containers of infra/compose.yaml, whose state is
+# ephemeral by design (see up.sh).
+if [ "${ICEGRES_STACK:-local}" = compose ]; then
+  echo "==> Removing the stack containers (infra/compose.yaml)"
+  docker compose -f "$(dirname "$SCRIPT_DIR")/compose.yaml" down --volumes --remove-orphans
+  echo "Stack is down. Container state discarded."
+  exit 0
+fi
+
 echo "==> Stopping Lakekeeper"
 "$SCRIPT_DIR/lakekeeper-stop.sh"
 

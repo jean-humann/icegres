@@ -1,15 +1,53 @@
 #!/usr/bin/env bash
 # Bring up the whole local lakehouse stack: Postgres -> RustFS -> Lakekeeper.
 # Idempotent: safe to re-run at any time. Ends with health checks.
+#
+# ICEGRES_STACK selects how the three services run:
+#   local   (default) the source-built binaries under infra/ (README.md)
+#   compose the pinned container images of infra/compose.yaml (CI; Linux)
+# Both serve the same endpoints, so the bootstrap below is shared.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INFRA_DIR="$(dirname "$SCRIPT_DIR")"
+STACK="${ICEGRES_STACK:-local}"
 
-echo "==> Starting Postgres (127.0.0.1:5433)"
-"$SCRIPT_DIR/pg-start.sh"
+# wait_http <what> <url> <seconds>: until the URL answers with any HTTP status.
+wait_http() {
+  local what=$1 url=$2 secs=$3 code
+  for _ in $(seq 1 "$secs"); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' "$url" || true)
+    if [ -n "$code" ] && [ "$code" != "000" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "ERROR: $what did not answer on $url within ${secs}s" >&2
+  return 1
+}
 
-echo "==> Starting RustFS (127.0.0.1:9000)"
-"$SCRIPT_DIR/rustfs-start.sh"
+case "$STACK" in
+  local)
+    echo "==> Starting Postgres (127.0.0.1:5433)"
+    "$SCRIPT_DIR/pg-start.sh"
+
+    echo "==> Starting RustFS (127.0.0.1:9000)"
+    "$SCRIPT_DIR/rustfs-start.sh"
+    ;;
+  compose)
+    command -v docker >/dev/null 2>&1 \
+      || { echo "ERROR: ICEGRES_STACK=compose needs docker" >&2; exit 1; }
+    COMPOSE=(docker compose -f "$INFRA_DIR/compose.yaml")
+    echo "==> Starting Postgres, RustFS and Lakekeeper containers (infra/compose.yaml)"
+    "${COMPOSE[@]}" up -d
+    wait_http "RustFS" http://127.0.0.1:9000/ 60 \
+      || { "${COMPOSE[@]}" logs rustfs | tail -n 30 >&2; exit 1; }
+    ;;
+  *)
+    echo "ERROR: unknown ICEGRES_STACK=$STACK (expected local or compose)" >&2
+    exit 1
+    ;;
+esac
 
 # Ensure the "lakehouse" bucket exists (idempotent; needs awscli).
 if command -v aws >/dev/null 2>&1; then
@@ -23,7 +61,20 @@ else
 fi
 
 echo "==> Starting Lakekeeper (127.0.0.1:8181)"
-"$SCRIPT_DIR/lakekeeper-start.sh"
+if [ "$STACK" = compose ]; then
+  # The container waits for Postgres and runs its migrations first.
+  for _ in $(seq 1 90); do
+    curl -sf -o /dev/null http://127.0.0.1:8181/health && break
+    sleep 1
+  done
+  curl -sf -o /dev/null http://127.0.0.1:8181/health || {
+    "${COMPOSE[@]}" logs lakekeeper-migrate lakekeeper | tail -n 40 >&2
+    echo "ERROR: lakekeeper did not become healthy within 90s" >&2
+    exit 1
+  }
+else
+  "$SCRIPT_DIR/lakekeeper-start.sh"
+fi
 
 # Bootstrap (only succeeds once; ignore failures on re-run).
 curl -sf -X POST http://127.0.0.1:8181/management/v1/bootstrap \
