@@ -273,3 +273,48 @@ async fn concurrent_hits_on_one_key_are_all_correct() {
     }
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
 }
+
+/// A cached plan that fails physical planning is a miss, not an error: the
+/// hook evicts it, re-plans the statement exactly as a miss would, answers
+/// with the statement's own rows, and files the fresh plan in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hit_that_fails_physical_planning_evicts_and_re_plans() {
+    let ns = "plancache_broken_hit";
+    let ctx = fixture(ns).await;
+    let hook = PlanCacheHook::new();
+    let sql = topk(ns);
+    let expected = reference_count(&ctx, &sql).await;
+    assert!(expected > 0);
+    let first = via_hook(&hook, &ctx, &sql).await;
+    assert_eq!(first.len(), expected);
+
+    // Swap the entry for a plan the physical planner refuses (a statement
+    // node), keeping its validated table versions so the lookup still hits.
+    let key = PlanKey::from_state(&ctx.state(), parse(&sql).to_string());
+    let (_, tables) = hook.cache.lookup(&key).expect("the statement is cached");
+    let broken = Arc::new(
+        ctx.state()
+            .create_logical_plan("START TRANSACTION")
+            .await
+            .unwrap(),
+    );
+    assert!(
+        physical_plan(&ctx.state(), &broken).await.is_err(),
+        "the substitute must fail physical planning"
+    );
+    hook.cache.insert(key.clone(), broken.clone(), tables);
+    let (hit, _) = hook.cache.lookup(&key).expect("the broken entry is a hit");
+    assert!(Arc::ptr_eq(&hit, &broken));
+
+    let again = via_hook(&hook, &ctx, &sql).await;
+    assert_eq!(
+        again, first,
+        "the re-plan answers with the statement's rows"
+    );
+    let (replanned, _) = hook.cache.lookup(&key).expect("the re-plan is cached");
+    assert!(
+        !Arc::ptr_eq(&replanned, &broken),
+        "the broken entry must be evicted and replaced"
+    );
+    assert_eq!(hook.cache.len(), 1);
+}

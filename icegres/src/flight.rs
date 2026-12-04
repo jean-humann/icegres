@@ -743,15 +743,20 @@ impl FlightPlanner {
         // one AST, so the cached plan is this checked AST's plan.
         let key = PlanKey::from_state(&state, checked.sql.clone());
         if let Some((logical, tables)) = self.plans.lookup(&key) {
-            let plan = plancache::physical_plan(&state, &logical)
-                .await
-                .map_err(planning_failed)?;
-            // A commit racing physical planning re-plans from the statement below.
-            if plancache::versions_current(&tables) {
-                if let Some(t) = t {
-                    crate::timing::record("plan_cache_hit", t.elapsed());
+            // A commit racing physical planning — or a cached plan that no
+            // longer physical-plans — re-plans from the statement below.
+            match plancache::physical_plan(&state, &logical).await {
+                Ok(plan) if plancache::versions_current(&tables) => {
+                    if let Some(t) = t {
+                        crate::timing::record("plan_cache_hit", t.elapsed());
+                    }
+                    return Ok(plan);
                 }
-                return Ok(plan);
+                Ok(_) => {}
+                Err(e) => {
+                    debug!(error = %e, "cached Flight plan failed physical planning; re-planning");
+                    self.plans.evict(&key, &logical);
+                }
             }
         }
         let logical = state
@@ -901,14 +906,14 @@ impl FlightPlanner {
         if let Some(stashed) = stashed.and_then(StashedPlan::take_if_valid) {
             let t = crate::timing::enabled().then(Instant::now);
             let state = ctx.state();
-            let plan = plancache::physical_plan(&state, &stashed.plan)
-                .await
-                .map_err(planning_failed)?;
-            if plancache::versions_current(&stashed.tables) {
-                if let Some(t) = t {
-                    crate::timing::record("flight_doget_stash_hit", t.elapsed());
+            // A plan that no longer physical-plans is a miss like any other.
+            if let Ok(plan) = plancache::physical_plan(&state, &stashed.plan).await {
+                if plancache::versions_current(&stashed.tables) {
+                    if let Some(t) = t {
+                        crate::timing::record("flight_doget_stash_hit", t.elapsed());
+                    }
+                    return Ok(plan);
                 }
-                return Ok(plan);
             }
         }
         // Miss (version mismatch/expired/evicted/retried/foreign ticket):

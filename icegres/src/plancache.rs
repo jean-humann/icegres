@@ -334,6 +334,20 @@ impl PlanCache {
         }
     }
 
+    /// Drop `key`'s entry if it still holds `plan` — the entry a caller's
+    /// lookup returned and found unusable (it failed physical planning).
+    /// A newer plan a concurrent miss filed under the same key is kept.
+    pub(crate) fn evict(&self, key: &PlanKey, plan: &Arc<LogicalPlan>) {
+        let mut guard = crate::freshness::recover("plan cache", self.entries.lock());
+        if guard
+            .0
+            .get(key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.plan, plan))
+        {
+            guard.0.remove(key);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.lock().expect("plan cache poisoned").0.len()
@@ -821,13 +835,21 @@ impl PlanCacheHook {
         // not re-executable).
         let lookup_started = Instant::now();
         if let Some((logical, tables)) = self.cache.lookup(&key) {
-            let plan = physical_plan(&state, &logical)
-                .await
-                .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-            // The physical plan pinned the scanned snapshots just now: they
-            // must still be the versions the hit was validated against (a
-            // commit racing this window re-plans from SQL below instead).
-            if versions_current(&tables) {
+            // The physical plan pins the scanned snapshots: they must still
+            // be the versions the hit was validated against (a commit racing
+            // this window re-plans from SQL below instead). A cached plan
+            // that no longer physical-plans is evicted and re-planned the
+            // same way: the statement itself decides whether the client
+            // sees an error, never a stale cache entry.
+            let plan = match physical_plan(&state, &logical).await {
+                Ok(plan) => Some(plan),
+                Err(e) => {
+                    tracing::debug!(error = %e, "cached plan failed physical planning; re-planning");
+                    self.cache.evict(&key, &logical);
+                    None
+                }
+            };
+            if let Some(plan) = plan.filter(|_| versions_current(&tables)) {
                 metrics()
                     .plan_cache_hits_total
                     .fetch_add(1, Ordering::Relaxed);
