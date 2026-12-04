@@ -138,6 +138,12 @@ is interruptible again, including the reload and retry after a conflict. A
 commit whose outcome is unknown (a lost response) keeps running until it is
 reconciled.
 
+A statement interrupted inside a transaction block fails the transaction,
+as any error does: the connection reports the failed state, every later
+statement answers `25P02` and writes nothing, and `ROLLBACK` ends it. This
+holds when the `BEGIN` is in the same simple-query string as the
+interrupted statement too.
+
 A `COMMIT` interrupted before its catalog commit is sent discards the
 transaction (nothing is applied) and reports `57014`. `COPY … FROM STDIN` is
 not supported; `COPY … TO STDOUT` is a read and is cancellable throughout.

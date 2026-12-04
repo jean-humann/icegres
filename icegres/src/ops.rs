@@ -377,10 +377,13 @@ pub async fn serve_custom(
     );
 
     let factory = Arc::new(IcegresHandlerFactory {
-        service: Arc::new(crate::traced::TracedService::new(
-            Arc::new(DfSessionService::new_with_hooks(ctx, hooks)),
-            catalog,
-        )),
+        service: Arc::new(
+            crate::traced::TracedService::new(
+                Arc::new(DfSessionService::new_with_hooks(ctx, hooks)),
+                catalog,
+            )
+            .with_txn_registry(txn_registry.clone()),
+        ),
         auth,
         throttle: Arc::new(AuthThrottle::default()),
     });

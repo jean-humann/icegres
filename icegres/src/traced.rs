@@ -188,6 +188,9 @@ pub struct TracedService {
     /// `ICEGRES_STATEMENT_TIMEOUT_MS`: the deadline of a session that did
     /// not `SET statement_timeout` (0 = none). Validated at boot.
     default_timeout_ms: u64,
+    /// The transactions TxnHook holds open, which a failed message must not
+    /// hide (see [`TracedService::failed_message`]).
+    txns: Option<Arc<crate::txn::TxnRegistry>>,
 }
 
 impl TracedService {
@@ -208,7 +211,14 @@ impl TracedService {
             asof_parser,
             slow_ms,
             default_timeout_ms: stmtctl::env_default_ms().unwrap_or(0),
+            txns: None,
         }
+    }
+
+    /// The registry of the TxnHook in this service's hook chain.
+    pub fn with_txn_registry(mut self, txns: Arc<crate::txn::TxnRegistry>) -> Self {
+        self.txns = Some(txns);
+        self
     }
 
     /// Override the server-wide statement deadline (tests).
@@ -224,6 +234,27 @@ impl TracedService {
     fn end_of_message<C: ClientInfo>(&self, client: &mut C) {
         if client.transaction_status() == TransactionStatus::Idle {
             stmtctl::clear_local(client.metadata_mut());
+        }
+    }
+
+    /// A Query or an Execute failed: interrupted, or an error pgwire's
+    /// handler returned. pgwire records a message's transaction-state change
+    /// (its local copy of the status) only once every reply is sent, so a
+    /// failure in a string that also ran `BEGIN` leaves the connection
+    /// marked idle while TxnHook keeps the transaction open. Every later
+    /// "autocommit" statement would then join that hidden transaction, be
+    /// acknowledged, and never commit. Mark the connection in-transaction
+    /// instead: pgwire's error path turns that into the failed state
+    /// (ReadyForQuery 'E'), and TxnHook aborts the transaction at the next
+    /// statement (25P02 until ROLLBACK), as PostgreSQL does.
+    fn failed_message<C: ClientInfo>(&self, client: &mut C) {
+        if client.transaction_status() == TransactionStatus::Idle
+            && self
+                .txns
+                .as_ref()
+                .is_some_and(|txns| txns.active(client.socket_addr()))
+        {
+            client.set_transaction_status(TransactionStatus::Transaction);
         }
     }
 
@@ -259,6 +290,9 @@ impl SimpleQueryHandler for TracedService {
         // StatementBoundaryHook restarts it (stmtctl.rs).
         let (pid, timeout) = self.limits(client);
         let res = stmtctl::run(pid, timeout, self._on_query(client, query)).await;
+        if !matches!(res, Ok(Ok(()))) {
+            self.failed_message(client);
+        }
         self.end_of_message(client);
         interrupted(res)
     }
@@ -341,6 +375,9 @@ impl ExtendedQueryHandler for TracedService {
             .clone()
             .unwrap_or_else(|| DEFAULT_NAME.to_owned());
         let res = stmtctl::run(pid, timeout, self._on_execute(client, message)).await;
+        if !matches!(res, Ok(Ok(()))) {
+            self.failed_message(client);
+        }
         self.end_of_message(client);
         if res.is_err() {
             // The portal's stream was dropped mid-way: a later Execute must

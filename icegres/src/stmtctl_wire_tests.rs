@@ -224,6 +224,7 @@ impl Server {
             .await
             .unwrap(),
         );
+        let txns = Arc::new(TxnRegistry::new());
         let hooks: Vec<Arc<dyn QueryHook>> = match chain {
             Chain::Timeout => vec![
                 Arc::new(crate::stmtctl::StatementTimeoutHook::new(hook_default)),
@@ -232,7 +233,7 @@ impl Server {
             ],
             Chain::Full { .. } => crate::query_hooks(
                 engine,
-                Arc::new(TxnRegistry::new()),
+                txns.clone(),
                 catalog.clone(),
                 buffer.clone(),
                 false,
@@ -248,6 +249,10 @@ impl Server {
         );
         if let Some(ms) = default_ms {
             service = service.with_statement_timeout_ms(ms);
+        }
+        if matches!(chain, Chain::Full { .. }) {
+            // As the server does (ops.rs): TxnHook's registry.
+            service = service.with_txn_registry(txns);
         }
         let factory = Arc::new(IcegresHandlerFactory {
             service: Arc::new(service),
@@ -888,4 +893,98 @@ async fn reset_and_discard_return_to_the_server_default() {
 
     // Any other RESET is still unknown to the parser.
     assert!(client.simple_query("RESET search_path").await.is_err());
+}
+
+/// After a statement failed inside a transaction block: every later
+/// statement, on either protocol, answers 25P02 and writes nothing, until
+/// ROLLBACK; then the session autocommits again. `k` is the row the test
+/// tries to write.
+async fn assert_failed_until_rollback(client: &Client, other: &Client, ns: &str, k: i64) {
+    let before = count(other, ns).await;
+    let insert = format!("INSERT INTO {ns}.t VALUES ({k}, {k})");
+    for sql in ["SET statement_timeout = 0", insert.as_str()] {
+        let err = client.simple_query(sql).await.unwrap_err();
+        assert_sqlstate(&err, &SqlState::IN_FAILED_SQL_TRANSACTION);
+    }
+    let err = client.execute(insert.as_str(), &[]).await.unwrap_err();
+    assert_sqlstate(&err, &SqlState::IN_FAILED_SQL_TRANSACTION);
+    assert_eq!(count(other, ns).await, before, "nothing was acknowledged");
+    client.simple_query("ROLLBACK").await.unwrap();
+    client.simple_query(&insert).await.unwrap();
+    assert_eq!(
+        count(other, ns).await,
+        before + 1,
+        "after ROLLBACK the session autocommits again"
+    );
+}
+
+/// A statement interrupted in the same simple-query string as the `BEGIN`
+/// that opened its transaction fails that transaction. pgwire records the
+/// string's BEGIN only once every reply is sent, so the connection used to
+/// look idle while the transaction stayed open, and every later
+/// "autocommit" write joined it: acknowledged, never committed. Both
+/// interruptions (deadline, CancelRequest), then the extended protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupt_in_the_string_that_began_a_transaction_fails_it() {
+    let ns = "stmt_begin_string";
+    let server = Server::start_full(ns, Some(0), false).await;
+    let other = server.connect().await;
+
+    // By the deadline.
+    let client = server.connect().await;
+    client
+        .simple_query("SET statement_timeout = 300")
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.simple_query(&format!("BEGIN; {SLOW_SELECT}")),
+    )
+    .await
+    .expect("the deadline must end the SELECT")
+    .unwrap_err();
+    assert_canceled(&err, BY_TIMEOUT);
+    server.assert_pool_drains().await;
+    assert_failed_until_rollback(&client, &other, ns, 1).await;
+
+    // By a CancelRequest.
+    let client = Arc::new(server.connect().await);
+    let token = client.cancel_token();
+    let running = {
+        let client = client.clone();
+        tokio::spawn(async move { client.simple_query(&format!("BEGIN; {SLOW_SELECT}")).await })
+    };
+    server.wait_until_reserving().await;
+    token.cancel_query(NoTls).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .expect("the cancel must end the SELECT")
+        .unwrap()
+        .unwrap_err();
+    assert_canceled(&err, BY_USER);
+    server.assert_pool_drains().await;
+    assert_failed_until_rollback(&client, &other, ns, 2).await;
+
+    // Extended protocol: the driver's BEGIN, then an interrupted Execute.
+    let mut client = server.connect().await;
+    let txn = client.transaction().await.unwrap();
+    txn.execute("SET LOCAL statement_timeout = 300", &[])
+        .await
+        .unwrap();
+    // A SELECT is refused there (0A000), so the interrupted statement is a
+    // slow INSERT … SELECT.
+    let slow_insert = format!("INSERT INTO {ns}.t {SLOW_SELECT}");
+    let err = tokio::time::timeout(Duration::from_secs(10), txn.execute(&slow_insert, &[]))
+        .await
+        .expect("the deadline must end the INSERT")
+        .unwrap_err();
+    assert_canceled(&err, BY_TIMEOUT);
+    server.assert_pool_drains().await;
+    let err = txn
+        .execute(&format!("INSERT INTO {ns}.t VALUES (3, 3)"), &[])
+        .await
+        .unwrap_err();
+    assert_sqlstate(&err, &SqlState::IN_FAILED_SQL_TRANSACTION);
+    txn.rollback().await.unwrap();
+    assert_eq!(count(&other, ns).await, 2, "rows 1 and 2 only");
 }
