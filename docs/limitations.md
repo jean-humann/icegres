@@ -798,6 +798,22 @@ cover specific owners and do not establish a hard process RSS ceiling.
   files to the object store's own lifecycle (object-store cleanup is out of
   verify's reach, as above).
 
+## Session settings (`SET`)
+
+- **All pgwire connections share one engine session.** Until each
+  connection gets its own session state, `SET` accepts only settings kept
+  per connection (`application_name`, `DateStyle`, `IntervalStyle`,
+  `bytea_output`, `extra_float_digits`, `statement_timeout`, `search_path`,
+  `TimeZone`) and the no-op settings drivers send at connect or on pool
+  checkout (`client_encoding` UTF8, `standard_conforming_strings = on`,
+  `client_min_messages`, `lock_timeout`, `ssl_renegotiation_limit`,
+  `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL …`, …). Any
+  other `SET`, every `datafusion.*` key included, fails with `0A000`: tune
+  engine options at start with `ICEGRES_DF_OPTS`. `TimeZone` changes only
+  how the connection's results are rendered, not the engine's
+  `datafusion.execution.time_zone`. Flight SQL has no per-connection state
+  and refuses every `SET`/`RESET`.
+
 ## Transport / security
 
 - **Arrow Flight SQL TLS is in-process** (`flight-serve --tls-cert/--tls-key`),
