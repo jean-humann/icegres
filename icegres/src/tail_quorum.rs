@@ -1378,6 +1378,71 @@ mod tests {
         );
     }
 
+    // Every open() is a new election. With the horizon advancing, the
+    // term history the acceptors persist stays a handful of entries
+    // instead of one per term ever elected; unbounded, it outgrows the
+    // message header after a few thousand terms and the tail can never be
+    // elected again. Every acked write replays exactly once along the way.
+    #[test]
+    fn reopened_tail_keeps_the_persisted_term_history_bounded() {
+        const REOPENS: u64 = 40;
+        let (acceptors, addrs) = spawn_cluster("term-history");
+        let mut acked: Vec<u64> = Vec::new();
+        let mut watermark: Option<u64> = None;
+        for i in 0..REOPENS {
+            let tail = QuorumTail::open_with_config(cfg(&addrs, 5000)).unwrap();
+            // What was acked and not yet covered replays once, in order.
+            let replayed = tail.replay().unwrap();
+            let pending: Vec<u64> = replayed
+                .iter()
+                .find(|r| r.ident == ident())
+                .map(|t| {
+                    let (frames, _) =
+                        crate::tail::drop_stale_frames(t.frames.clone(), t.sidecar_watermark);
+                    frames.iter().map(|(s, _)| *s).collect()
+                })
+                .unwrap_or_default();
+            let expected: Vec<u64> = acked
+                .iter()
+                .copied()
+                .filter(|s| watermark.is_none_or(|w| *s > w))
+                .collect();
+            assert_eq!(pending, expected, "replay after reopen {i}");
+            // Cover everything acked so far; the next appends carry the
+            // horizon to the acceptors.
+            if let Some(&last) = acked.last() {
+                tail.record_watermark(&ident(), last).unwrap();
+                tail.truncate(&ident(), last).unwrap();
+                watermark = Some(last);
+            }
+            for v in 0..2 {
+                let s = tail
+                    .append(
+                        &ident(),
+                        TailOpKind::Append,
+                        &[batch(&[(2 * i + v) as i64])],
+                    )
+                    .unwrap();
+                assert!(acked.last().is_none_or(|l| s > *l), "sequence {s} reused");
+                acked.push(s);
+            }
+        }
+        for a in &acceptors {
+            let control: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(a.dir.join("control.json")).unwrap())
+                    .unwrap();
+            let term = control["term"].as_u64().unwrap();
+            let history =
+                crate::quorum::proto::TermHistory::from_json(&control["term_history"]).unwrap();
+            assert!(term >= REOPENS, "only {term} terms were elected");
+            assert!(
+                history.0.len() <= 4,
+                "after {term} terms the persisted history holds {} entries: {history:?}",
+                history.0.len()
+            );
+        }
+    }
+
     // FIX (C5): a FAILED competing election (terms bumped by bare votes,
     // no records written, campaigner gone) must not poison the tail — one
     // internal re-election recovers ownership and the in-flight append

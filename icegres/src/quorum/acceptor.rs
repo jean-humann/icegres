@@ -2517,4 +2517,371 @@ mod tests {
             "the reported horizon must cover the GC'd (unretained) prefix"
         );
     }
+
+    // ---------- bounded term history ----------
+
+    use std::collections::VecDeque;
+
+    use crate::quorum::proposer::{compute_start, next_history, pick_donor, quorum_horizon};
+
+    fn wal_range(a: &Acceptor<MemControl, MemWal>, from: u64, to: u64) -> Vec<u8> {
+        if from == to {
+            Vec::new()
+        } else {
+            a.wal.read(from, to).unwrap()
+        }
+    }
+
+    /// Mirrors the header bound `process_blocking` enforces before it
+    /// answers a vote or adopts an election.
+    fn assert_fits_header(what: &str, history: &TermHistory, msg: &Message) {
+        assert!(
+            512 + history.header_bytes() <= MAX_HEADER_BYTES,
+            "{what}: a term history of {} entries no longer fits the bounded header",
+            history.0.len()
+        );
+        if let Err(e) = msg.encode() {
+            panic!("{what}: {e:#}");
+        }
+    }
+
+    fn ok_append(
+        a: &mut Acceptor<MemControl, MemWal>,
+        term: u64,
+        begin: u64,
+        bytes: &[u8],
+        commit: u64,
+        horizon: u64,
+    ) {
+        let resp = a.process(Message::Append {
+            term,
+            begin_lsn: begin,
+            end_lsn: begin + bytes.len() as u64,
+            commit_lsn: commit,
+            horizon_lsn: horizon,
+            records: bytes.to_vec(),
+        });
+        assert!(
+            matches!(resp, Message::AppendResp { ok: true, .. }),
+            "append at {begin} in term {term}: {resp:?}"
+        );
+    }
+
+    /// Elections the long run performs: far past the ~3,000 after which an
+    /// unbounded history overflows the 64 KiB header.
+    const LONG_RUN_ELECTIONS: u64 = 10_000;
+    /// The horizon trails the commit by this many elections (coverage into
+    /// the lakehouse lags the tail).
+    const HORIZON_LAG: usize = 50;
+
+    #[derive(Debug, Default)]
+    struct RunStats {
+        max_history: usize,
+        divergent_tails_truncated: u64,
+        lagging_caught_up: u64,
+        fenced_below_base: u64,
+    }
+
+    /// Drives three in-memory acceptors through `elections` elections the
+    /// way `Quorum::open` does (vote, donor, recovery, bounded history,
+    /// per-acceptor start, catch-up, then writes), mixing idle terms,
+    /// short outages (a keeper that falls behind with an unacknowledged
+    /// tail and comes back) and long ones (a keeper that falls behind
+    /// across a pruned, garbage-collected range and must be fenced and
+    /// re-seeded).
+    ///
+    /// Next to every keeper it keeps a SHADOW of the unbounded history the
+    /// keeper would store without pruning, and checks each election
+    /// against it: the same `last_log_term` (so the same donor), and the
+    /// same start for every keeper the proposer can still catch up — a
+    /// keeper whose full-history start is below the base must also be
+    /// below it with bounded histories. It checks the committed log too:
+    /// every acknowledged write survives every failover exactly once.
+    fn run_elections(elections: u64) -> RunStats {
+        let mut keepers: Vec<Acceptor<MemControl, MemWal>> =
+            (0..3).map(|_| mem_acceptor()).collect();
+        let mut full: Vec<TermHistory> = vec![TermHistory::default(); 3];
+        let mut down_until = [0u64; 3];
+        let mut returning = [false; 3];
+        let mut reseed = [false; 3];
+        // The committed log from lsn 0: what a client was told is durable.
+        let mut truth: Vec<u8> = Vec::new();
+        let mut commits: VecDeque<u64> = VecDeque::new();
+        let mut next_seq = 1u64;
+        let mut stats = RunStats::default();
+        let mut last_in_sync = Vec::new();
+        for e in 1..=elections {
+            for i in 0..3 {
+                if reseed[i] {
+                    // Operator replaces the fenced keeper by an empty one.
+                    keepers[i] = mem_acceptor();
+                    full[i] = TermHistory::default();
+                    reseed[i] = false;
+                    returning[i] = false;
+                }
+            }
+            let live: Vec<usize> = (0..3).filter(|&i| down_until[i] <= e).collect();
+            assert!(live.len() >= 2, "election {e}: the schedule keeps a quorum");
+            let term = live.iter().map(|&i| keepers[i].state.term).max().unwrap() + 1;
+            // Votes.
+            let mut flush = [0u64; 3];
+            let mut vh: Vec<TermHistory> = vec![TermHistory::default(); 3];
+            let mut horizons = Vec::new();
+            let mut candidates = Vec::new();
+            for &i in &live {
+                let resp = vote(&mut keepers[i], term);
+                let Message::VoteResponse {
+                    granted,
+                    flush_lsn,
+                    last_log_term,
+                    term_history,
+                    horizon_lsn,
+                    ..
+                } = &resp
+                else {
+                    panic!("election {e}: vote response expected, got {resp:?}");
+                };
+                assert_fits_header(&format!("vote of term {term}"), term_history, &resp);
+                assert!(*granted, "election {e}: vote refused");
+                assert_eq!(
+                    *last_log_term,
+                    full[i].last_log_term(*flush_lsn),
+                    "election {e}: bounding changed keeper {i}'s last_log_term"
+                );
+                flush[i] = *flush_lsn;
+                vh[i] = term_history.clone();
+                horizons.push(*horizon_lsn);
+                candidates.push((i, *last_log_term, *flush_lsn));
+            }
+            let donor = pick_donor(&candidates).unwrap();
+            let term_start = flush[donor];
+            let base = *horizons.iter().max().unwrap();
+            // Recovery: no committed byte may be missing from the donor.
+            let committed = truth.len() as u64;
+            assert!(
+                term_start >= committed,
+                "election {e}: the donor lost committed records"
+            );
+            assert_eq!(
+                wal_range(&keepers[donor], base, committed),
+                &truth[base as usize..],
+                "election {e}: the donor disagrees with the committed log"
+            );
+            let recovered = wal_range(&keepers[donor], committed, term_start);
+            truth.extend_from_slice(&recovered);
+            let history =
+                next_history(&vh[donor], term, term_start, quorum_horizon(&horizons)).unwrap();
+            let mut full_history = full[donor].up_to(term_start);
+            full_history.0.push(TermLsn {
+                term,
+                lsn: term_start,
+            });
+            stats.max_history = stats.max_history.max(history.0.len());
+            // Per-keeper start + elected handshake + catch-up.
+            let commit = truth.len() as u64;
+            let horizon = commits
+                .len()
+                .checked_sub(HORIZON_LAG)
+                .map_or(0, |k| commits[k]);
+            let mut in_sync = Vec::new();
+            for &i in &live {
+                let start = compute_start(&history, &vh[i], flush[i], term, base).unwrap();
+                let start_full = compute_start(
+                    &full_history,
+                    &full[i].up_to(flush[i]),
+                    flush[i],
+                    term,
+                    base,
+                )
+                .unwrap();
+                if keepers[i].wal.is_empty() {
+                    // A re-seeded keeper that holds no record yet joins at
+                    // the base (an unbounded history would still name the
+                    // terms it adopted at an empty flush position).
+                    assert!(start <= base, "election {e}: empty keeper {i}");
+                } else if start_full >= base {
+                    assert_eq!(
+                        start, start_full,
+                        "election {e}: keeper {i} gets another start than with the full history"
+                    );
+                } else {
+                    assert!(
+                        start < base,
+                        "election {e}: keeper {i} must stay refused (full-history start \
+                         {start_full} < base {base}) but bounded start is {start}"
+                    );
+                }
+                if start < base {
+                    stats.fenced_below_base += 1;
+                    reseed[i] = true;
+                    continue;
+                }
+                let msg = Message::Elected {
+                    term,
+                    start_lsn: start,
+                    term_history: history.clone(),
+                };
+                assert_fits_header(&format!("election of term {term}"), &history, &msg);
+                let resp = keepers[i].process(msg);
+                assert!(
+                    matches!(resp, Message::ElectedResp { ok: true, .. }),
+                    "election {e}: keeper {i} refused start {start}: {resp:?}"
+                );
+                full[i] = full_history.clone();
+                if start < flush[i] {
+                    stats.divergent_tails_truncated += 1;
+                }
+                if start < term_start {
+                    let bytes = &truth[start as usize..term_start as usize];
+                    ok_append(&mut keepers[i], term, start, bytes, commit, horizon);
+                }
+                if std::mem::take(&mut returning[i]) {
+                    stats.lagging_caught_up += 1;
+                }
+                in_sync.push(i);
+            }
+            assert!(in_sync.len() >= 2, "election {e}: no quorum caught up");
+            // Writes: every fourth term is idle (a restart that wrote
+            // nothing); the others acknowledge one or two statements.
+            if e % 4 != 0 {
+                let n = 1 + (e % 2) as usize;
+                let items: Vec<(&str, u64, &[u8])> = (0..n)
+                    .map(|k| ("demo.t", next_seq + k as u64, b"row".as_slice()))
+                    .collect();
+                let begin = truth.len() as u64;
+                let (bytes, end) = records(begin, &items);
+                for &i in &in_sync {
+                    ok_append(&mut keepers[i], term, begin, &bytes, commit, horizon);
+                }
+                // Acked by every in-sync keeper (>= a quorum): committed.
+                truth.extend_from_slice(&bytes);
+                assert_eq!(truth.len() as u64, end);
+                next_seq += n as u64;
+            }
+            commits.push_back(truth.len() as u64);
+            // Now and then a write reaches one keeper only (never
+            // acknowledged) and that keeper drops out: shortly (it comes
+            // back with a divergent tail above the base) or for long (the
+            // base moves past its divergence point while it is away).
+            if e % 97 == 0 && in_sync.len() == 3 {
+                let x = in_sync[(e / 97) as usize % 3];
+                let begin = truth.len() as u64;
+                let (bytes, _) = records(begin, &[("demo.stray", e, b"unacked")]);
+                ok_append(&mut keepers[x], term, begin, &bytes, commit, horizon);
+                let away = if e % 5 == 0 {
+                    4 * HORIZON_LAG as u64
+                } else {
+                    7 + e % 29
+                };
+                down_until[x] = e + 1 + away;
+                returning[x] = true;
+                in_sync.retain(|&i| i != x);
+            }
+            last_in_sync = in_sync;
+        }
+        // Exactly-once: the committed log holds every acknowledged
+        // statement once, in order, and no unacknowledged one.
+        let recs = decode_records(&truth, 0).unwrap();
+        let seqs: Vec<u64> = recs
+            .iter()
+            .inspect(|r| assert_eq!(r.table_key, "demo.t", "an unacked write was committed"))
+            .map(|r| r.seq)
+            .collect();
+        assert_eq!(seqs, (1..next_seq).collect::<Vec<_>>());
+        // Every keeper in sync holds exactly the committed log it retains.
+        assert!(last_in_sync.len() >= 2);
+        for &i in &last_in_sync {
+            let Some((s, b)) = keepers[i].wal.log.as_ref() else {
+                continue;
+            };
+            assert_eq!(
+                *s as usize + b.len(),
+                truth.len(),
+                "keeper {i} is not at the head"
+            );
+            assert_eq!(&truth[*s as usize..], &b[..], "keeper {i} diverges");
+        }
+        stats
+    }
+
+    // The defect: every election appended one entry and nothing ever
+    // removed one, so after ~3,000 elections the history no longer fit a
+    // vote or election header and no proposer could be elected again.
+    #[test]
+    fn many_elections_keep_the_term_history_bounded() {
+        let stats = run_elections(LONG_RUN_ELECTIONS);
+        eprintln!("{LONG_RUN_ELECTIONS} elections: {stats:?}");
+        // One entry per term that wrote above the quorum horizon (which
+        // trails by HORIZON_LAG elections), plus the current term.
+        assert!(
+            stats.max_history <= HORIZON_LAG + 8,
+            "term history grew to {} entries",
+            stats.max_history
+        );
+        // The schedule exercised both lagging-keeper outcomes.
+        assert!(stats.lagging_caught_up >= 10, "{stats:?}");
+        assert!(stats.divergent_tails_truncated >= 10, "{stats:?}");
+        assert!(stats.fenced_below_base >= 5, "{stats:?}");
+    }
+
+    // A keeper that fell behind across a pruned range: its last common
+    // term with the proposer is gone from the bounded history, and the
+    // records it would need are gone from the retained log. It is refused
+    // (start below the base) exactly as the full history refuses it, and
+    // its divergent, never-acknowledged tail is never adopted.
+    #[test]
+    fn keeper_behind_a_pruned_range_is_refused_like_with_the_full_history() {
+        // Full history: terms 1..=9 each started 100 bytes apart; the
+        // lagging keeper stopped inside term 2 with an unacked tail.
+        let full = th(&[
+            (1, 0),
+            (2, 100),
+            (3, 200),
+            (4, 300),
+            (5, 400),
+            (6, 500),
+            (7, 600),
+            (8, 700),
+            (9, 800),
+        ]);
+        let lagging = th(&[(1, 0), (2, 100)]);
+        let lagging_flush = 150;
+        // The quorum horizon (and thus the base) is 650.
+        let base = 650;
+        let bounded = next_history(&full.up_to(799), 9, 800, 650).unwrap();
+        assert_eq!(bounded, th(&[(7, 600), (8, 700), (9, 800)]));
+        let start_full = compute_start(&full, &lagging, lagging_flush, 9, base).unwrap();
+        let start = compute_start(&bounded, &lagging, lagging_flush, 9, base).unwrap();
+        assert_eq!(start_full, 150);
+        assert_eq!(start, 600);
+        assert!(start < base && start_full < base);
+        // The acceptor computes its side of the handshake from the same
+        // histories and lands on the same point, so the two never disagree.
+        assert_eq!(
+            find_highest_common_point(&bounded, &lagging, lagging_flush).unwrap(),
+            None
+        );
+        // A different split of the same log is a corruption, not a match.
+        assert!(compute_start(&bounded, &th(&[(8, 650)]), 700, 9, base).is_err());
+    }
+
+    // A keeper that fell behind but not across the pruned range: its
+    // divergence point is above the floor, so its last common term
+    // survives bounding and it catches up from the exact same start.
+    #[test]
+    fn keeper_behind_above_the_floor_catches_up_from_the_same_start() {
+        let full = th(&[(1, 0), (2, 100), (3, 200), (4, 300), (5, 400)]);
+        let lagging = th(&[(1, 0), (2, 100), (3, 200)]);
+        let base = 150;
+        let bounded = next_history(&full.up_to(399), 5, 400, 150).unwrap();
+        assert_eq!(bounded, th(&[(2, 100), (3, 200), (4, 300), (5, 400)]));
+        // Stopped inside term 3 with an unacked tail beyond term 4's start.
+        for flush in [250, 320] {
+            let start_full = compute_start(&full, &lagging, flush, 5, base).unwrap();
+            let start = compute_start(&bounded, &lagging, flush, 5, base).unwrap();
+            assert_eq!(start, start_full);
+            assert_eq!(start, flush.min(300));
+        }
+    }
+
 }
