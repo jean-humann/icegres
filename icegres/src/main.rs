@@ -13,6 +13,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// `AS OF` time-travel SQL sugar — raw-statement rewrite to the
 /// `table@snapshot` path (roadmap-v2 P5; see the module's dialect note).
 mod asof;
+/// Per-peer failed-authentication throttle, shared by the pgwire and Flight
+/// listeners (icegresd includes it by path for its front SCRAM exchange).
+mod auth_throttle;
 /// The `user:password` auth file parser; its only user in this binary is
 /// pgauth, so it is gated the same way (icegresd includes it by path).
 #[cfg(feature = "managed")]

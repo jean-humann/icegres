@@ -57,11 +57,9 @@
 //! Plain TCP health checks (e.g. Kubernetes `tcpSocket`, `nc -z`) work too:
 //! connect + close is enough.
 
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fs::File;
 use std::io::BufReader;
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -102,6 +100,8 @@ use tracing::{info, warn, Instrument};
 // auth backend is injected as a trait object (dyn AuthSource) so the concrete
 // FileAuthSource backend can live behind the `managed` feature.
 use crate::txn::TxnRegistry;
+
+pub(crate) use crate::auth_throttle::AuthThrottle;
 
 /// Core seam for the managed basic-auth backend: verify a plaintext
 /// username/password (used by the Flight SQL handshake). The concrete
@@ -167,52 +167,6 @@ impl StartupHandler for IcegresStartupHandler {
                 return res;
             }
         }
-    }
-}
-
-/// Per-peer failed-authentication throttle (production-readiness audit #4):
-/// a brute-forcer opening connection after connection to guess passwords is
-/// slowed by an escalating delay applied BEFORE each SASL exchange, keyed by
-/// source IP. Only consulted when `--auth-file` is set (no auth ⇒ no failures).
-/// Failures older than `AUTH_WINDOW` decay. Shared seam: the Flight listener
-/// applies the SAME throttle to its basic-auth handshake and per-RPC `Basic`
-/// headers (flight.rs), so every credential-guessing surface backs off alike.
-#[derive(Default)]
-pub(crate) struct AuthThrottle {
-    peers: Mutex<HashMap<IpAddr, (u32, Instant)>>,
-}
-
-/// Failures older than this decay to zero (a legitimate user who once mistyped
-/// is not penalized forever).
-const AUTH_WINDOW: Duration = Duration::from_secs(60);
-/// Per-failure backoff step and its cap.
-const AUTH_STEP: Duration = Duration::from_millis(250);
-const AUTH_MAX_DELAY: Duration = Duration::from_secs(5);
-
-impl AuthThrottle {
-    /// Backoff to apply before this peer's next auth attempt, if any.
-    pub(crate) fn penalty(&self, ip: IpAddr) -> Option<Duration> {
-        let peers = self.peers.lock().expect("auth throttle lock poisoned");
-        let (count, last) = peers.get(&ip)?;
-        if *count == 0 || last.elapsed() >= AUTH_WINDOW {
-            return None;
-        }
-        Some(AUTH_STEP.saturating_mul(*count).min(AUTH_MAX_DELAY))
-    }
-
-    /// Record a failed auth from `ip` (escalates its backoff).
-    pub(crate) fn record_failure(&self, ip: IpAddr) {
-        let mut peers = self.peers.lock().expect("auth throttle lock poisoned");
-        // Bound memory under a many-IP flood: drop peers whose last failure has
-        // decayed out of the window before inserting.
-        peers.retain(|_, (_, last)| last.elapsed() < AUTH_WINDOW);
-        let entry = peers.entry(ip).or_insert((0, Instant::now()));
-        if entry.1.elapsed() >= AUTH_WINDOW {
-            entry.0 = 0;
-        }
-        entry.0 = entry.0.saturating_add(1);
-        entry.1 = Instant::now();
-        warn!(%ip, failures = entry.0, "failed authentication; throttling this peer");
     }
 }
 
