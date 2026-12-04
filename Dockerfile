@@ -12,25 +12,48 @@
 #
 # The runtime stage is a slim Debian with a non-root user and CA certificates
 # only — no compiler, no shell tooling beyond the base. See docs/deployment.md.
+#
+# SBOM and provenance need a BuildKit builder that keeps attestations (e.g.
+# `docker buildx create --use`); CI does the same (.github/workflows/ci.yml):
+#   docker buildx build --sbom=true --provenance=mode=max \
+#     --output type=local,dest=out .     # writes out/sbom.spdx.json
+
+# Base images are pinned by digest, not only by tag, so a rebuild of the same
+# commit pulls the same bytes; the tag stays for humans. Read a new digest with
+# `docker buildx imagetools inspect <image:tag>`. The builder matches
+# rust-toolchain.toml; TLS is rustls (pure Rust), so no system OpenSSL.
+ARG RUST_IMAGE=docker.io/library/rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+ARG RUNTIME_IMAGE=docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+# ---- dependency inputs -----------------------------------------------------
+# What Cargo needs to resolve and compile the dependency graph, and nothing
+# else: the manifest, the lockfile, and the path crates the manifest points at
+# (vendor/, used by [patch.crates-io] overrides). This stage reruns on every
+# source change, but it only deletes files: the builder copies its result,
+# whose content changes only when the manifests or vendored crates do.
+FROM ${RUST_IMAGE} AS dep-inputs
+WORKDIR /build
+COPY icegres ./icegres
+RUN find icegres -mindepth 1 -maxdepth 1 \
+      ! -name Cargo.toml ! -name Cargo.lock ! -name vendor \
+      -exec rm -rf {} +
 
 # ---- builder ---------------------------------------------------------------
-# Pinned to the same toolchain as rust-toolchain.toml. TLS is rustls
-# (pure-Rust), so the build needs no system OpenSSL.
-FROM rust:1.96.1-bookworm AS builder
-
+FROM ${RUST_IMAGE} AS builder
 WORKDIR /build
 
-# Warm the dependency layer first: copy only the manifests (and the second
-# bin's source, which the crate references) so `cargo build` compiles the huge
-# pinned dependency graph (datafusion 52 / arrow 57 / iceberg 0.9.1 / tonic
-# 0.14) into a cached layer that only busts when Cargo.toml/Cargo.lock change.
-COPY icegres/Cargo.toml icegres/Cargo.lock ./icegres/
+# Warm the dependency layer first: stub the crate's own targets so
+# `cargo build` compiles the huge pinned dependency graph (datafusion /
+# arrow / iceberg / tonic) into a cached layer that only busts when the
+# manifests or vendored crates change. --locked: the image builds exactly the
+# reviewed Cargo.lock, never a re-resolved one.
+COPY --from=dep-inputs /build/icegres ./icegres
 RUN mkdir -p icegres/src/bin \
  && echo 'fn main() {}' > icegres/src/main.rs \
  && echo 'fn main() {}' > icegres/src/bin/icegresd.rs \
  && echo 'fn main() {}' > icegres/src/bin/icekeeperd.rs \
  && printf 'fn main() {}\n' > icegres/build.rs \
- && cargo build --release --manifest-path icegres/Cargo.toml \
+ && cargo build --release --locked --manifest-path icegres/Cargo.toml \
  && rm -rf icegres/src icegres/build.rs
 
 # Now the real sources. `.git` is copied (see .dockerignore) so build.rs can
@@ -41,13 +64,13 @@ COPY icegres ./icegres
 # Touch so cargo rebuilds the crate (not the cached deps) with real sources.
 RUN touch icegres/src/main.rs icegres/src/bin/icegresd.rs \
           icegres/src/bin/icekeeperd.rs icegres/build.rs \
- && cargo build --release --manifest-path icegres/Cargo.toml \
+ && cargo build --release --locked --manifest-path icegres/Cargo.toml \
  && cp icegres/target/release/icegres    /usr/local/bin/icegres \
  && cp icegres/target/release/icegresd   /usr/local/bin/icegresd \
  && cp icegres/target/release/icekeeperd /usr/local/bin/icekeeperd
 
 # ---- runtime ---------------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+FROM ${RUNTIME_IMAGE} AS runtime
 
 # ca-certificates: rustls verifies the REST catalog / S3 TLS chains against the
 # system trust store. tini: PID 1 signal forwarding so SIGTERM reaches icegres

@@ -8,6 +8,9 @@
 
 # Local test / bench runtime state.
 icegres/.e2e/
+infra/.data/
+infra/src/
+**/node_modules/
 bench/.run/
 bench/results/
 bench/clients/jars/
