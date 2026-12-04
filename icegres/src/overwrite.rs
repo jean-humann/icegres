@@ -2201,6 +2201,32 @@ impl PreparedCommit {
             snapshot_id,
         }
     }
+
+    /// The catalog request this commit posts (test fixtures replay it).
+    #[cfg(test)]
+    pub(crate) fn request(&self) -> &CommitTableRequest {
+        &self.request
+    }
+}
+
+#[cfg(test)]
+impl OverwriteEngine {
+    /// A [`for_tests`](Self::for_tests) engine that posts commits to
+    /// `catalog_uri` (a test fixture) with short timeouts and no HTTP
+    /// retries, reading tables from `catalog`.
+    pub(crate) fn for_tests_posting_to(catalog: Arc<dyn Catalog>, catalog_uri: String) -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_millis(500))
+                .connect_timeout(Duration::from_millis(500))
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            catalog_uri,
+            ..Self::for_tests(catalog, false)
+        }
+    }
 }
 
 /// Parse and validate the `icegres.primary-key` table property.
@@ -4640,6 +4666,104 @@ mod tests {
             &request,
             &catalog.load_table(table.identifier()).await.unwrap()
         ));
+    }
+
+    /// A request adding `snapshot_id` on top of `parent` (the branch head
+    /// it asserts), like a flush prepared against that head.
+    fn evidence_request(
+        table: &Table,
+        snapshot_id: i64,
+        parent: Option<i64>,
+    ) -> CommitTableRequest {
+        let mut request = regression_request(table, snapshot_id);
+        for requirement in &mut request.requirements {
+            if let TableRequirement::RefSnapshotIdMatch { snapshot_id, .. } = requirement {
+                *snapshot_id = parent;
+            }
+        }
+        for update in &mut request.updates {
+            if let TableUpdate::AddSnapshot { snapshot } = update {
+                *snapshot = Snapshot::builder()
+                    .with_snapshot_id(snapshot.snapshot_id())
+                    .with_parent_snapshot_id(parent)
+                    .with_sequence_number(snapshot.sequence_number())
+                    .with_timestamp_ms(snapshot.timestamp_ms())
+                    .with_manifest_list(snapshot.manifest_list().to_string())
+                    .with_summary(snapshot.summary().clone())
+                    .with_schema_id(table.metadata().current_schema_id())
+                    .build();
+            }
+        }
+        request
+    }
+
+    // C5: the history of the table, not the mere absence of a snapshot,
+    // decides an unknown buffered commit.
+    #[tokio::test]
+    async fn commit_evidence_reads_landed_rejected_and_not_yet_from_history() {
+        let catalog = regression_catalog().await;
+        let table = regression_table(&catalog, "t").await;
+        let ours = evidence_request(&table, 401, None);
+        // Nothing moved: the commit has not landed and can still land.
+        assert_eq!(
+            commit_evidence(&ours, table.metadata()),
+            CommitEvidence::NotYet
+        );
+        // It landed: its snapshot is in the table.
+        let landed = regression_apply(&table, &ours.updates);
+        assert_eq!(
+            commit_evidence(&ours, landed.metadata()),
+            CommitEvidence::Landed
+        );
+        // A later commit on top keeps it landed (it is on the chain).
+        let later = evidence_request(&landed, 402, Some(401));
+        let after = regression_apply(&landed, &later.updates);
+        assert_eq!(
+            commit_evidence(&ours, after.metadata()),
+            CommitEvidence::Landed
+        );
+        // Another writer moved the branch past our parent without it: the
+        // assert-ref-snapshot-id can never pass again.
+        let foreign = evidence_request(&table, 403, None);
+        let moved = regression_apply(&table, &foreign.updates);
+        assert_eq!(
+            commit_evidence(&ours, moved.metadata()),
+            CommitEvidence::Rejected
+        );
+        let foreign_next = evidence_request(&moved, 404, Some(403));
+        let moved_twice = regression_apply(&moved, &foreign_next.updates);
+        assert_eq!(
+            commit_evidence(&ours, moved_twice.metadata()),
+            CommitEvidence::Rejected
+        );
+        // Ours asserted head 403; the branch moved on to 404 without it.
+        let ours_on_403 = evidence_request(&moved, 405, Some(403));
+        assert_eq!(
+            commit_evidence(&ours_on_403, moved_twice.metadata()),
+            CommitEvidence::Rejected
+        );
+    }
+
+    // C5: no proof either way stays unknown — another table under the same
+    // name, or a chain that does not lead back to the asserted parent.
+    #[tokio::test]
+    async fn commit_evidence_without_proof_stays_unknown() {
+        let catalog = regression_catalog().await;
+        let table = regression_table(&catalog, "t").await;
+        let other = regression_table(&catalog, "other").await;
+        let ours = evidence_request(&other, 501, None);
+        assert_eq!(
+            commit_evidence(&ours, table.metadata()),
+            CommitEvidence::Unknown
+        );
+        // The branch was reset to a chain that never passes our parent.
+        let base = regression_apply(&table, &evidence_request(&table, 502, None).updates);
+        let ours = evidence_request(&base, 503, Some(502));
+        let reset = regression_apply(&table, &evidence_request(&table, 504, None).updates);
+        assert_eq!(
+            commit_evidence(&ours, reset.metadata()),
+            CommitEvidence::Unknown
+        );
     }
 
     #[tokio::test]

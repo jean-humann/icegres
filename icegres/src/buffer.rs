@@ -5852,3 +5852,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "buffer_settle_tests.rs"]
+mod settle_tests;
