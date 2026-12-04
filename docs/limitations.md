@@ -813,6 +813,20 @@ cover specific owners and do not establish a hard process RSS ceiling.
   how the connection's results are rendered, not the engine's
   `datafusion.execution.time_zone`. Flight SQL has no per-connection state
   and refuses every `SET`/`RESET`.
+- **Read-only session defaults are refused; `TimeZone` is per connection,
+  for display only.** `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`
+  and `SET default_transaction_read_only = on` fail with `0A000` (use a
+  `--read-only` listener). pgjdbc's default `readOnlyMode=transaction` sends
+  nothing on autocommit connections, so most JDBC tools are unaffected;
+  `readOnlyMode=always` breaks. `TimeZone` changes how this connection
+  renders `timestamptz`, never the engine's time zone or other connections.
+- **Client settings take every value form, but no transaction scope.**
+  `SET DATESTYLE TO ISO`, `SET search_path = demo, public`, `SET SESSION …`
+  and `SET … TO DEFAULT` (back to the server default, not to a value sent at
+  connection start) all apply to the connection. `SET LOCAL` of a client
+  setting fails with `0A000`, as icegres has no transaction-scoped settings.
+  `search_path` is stored and shown by `SHOW`, but it does not change how
+  table names resolve. `RESET` is a syntax error on pgwire.
 
 ## Transport / security
 
