@@ -41,6 +41,7 @@ use datafusion_postgres::pgwire::api::store::PortalStore;
 use datafusion_postgres::pgwire::api::{ClientInfo, ClientPortalStore, Type, DEFAULT_NAME};
 use datafusion_postgres::pgwire::error::{PgWireError, PgWireResult};
 use datafusion_postgres::pgwire::messages::extendedquery::{Execute, Parse, ParseComplete};
+use datafusion_postgres::pgwire::messages::response::TransactionStatus;
 use datafusion_postgres::pgwire::messages::simplequery::Query;
 use datafusion_postgres::pgwire::messages::PgWireBackendMessage;
 use datafusion_postgres::DfSessionService;
@@ -217,6 +218,15 @@ impl TracedService {
         self
     }
 
+    /// After a Query or an Execute: once no transaction is open any more, a
+    /// `SET LOCAL statement_timeout` ends (pgwire has already applied the
+    /// message's transaction-state change).
+    fn end_of_message<C: ClientInfo>(&self, client: &mut C) {
+        if client.transaction_status() == TransactionStatus::Idle {
+            stmtctl::clear_local(client.metadata_mut());
+        }
+    }
+
     /// The connection's backend pid (the cancel key) and the deadline of its
     /// next statement.
     fn limits<C: ClientInfo>(&self, client: &C) -> (i32, Option<Duration>) {
@@ -245,9 +255,12 @@ impl SimpleQueryHandler for TracedService {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        // A multi-statement string is bounded as one unit.
+        // Each statement of a string gets its own deadline: the
+        // StatementBoundaryHook restarts it (stmtctl.rs).
         let (pid, timeout) = self.limits(client);
-        interrupted(stmtctl::run(pid, timeout, self._on_query(client, query)).await)
+        let res = stmtctl::run(pid, timeout, self._on_query(client, query)).await;
+        self.end_of_message(client);
+        interrupted(res)
     }
 
     async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
@@ -257,6 +270,8 @@ impl SimpleQueryHandler for TracedService {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let _guard = QueryGuard::begin(kind_of(query), self.slow_ms);
+        // `RESET statement_timeout` / `RESET ALL`, which the parser lacks.
+        let query = stmtctl::rewrite_reset(query).unwrap_or(query);
         // AS OF sugar (asof.rs): rewrite the raw text to table@snapshot when
         // (and only when) the exact gated syntax is present.
         if let Some(rewritten) = self.asof.rewrite(query).await? {
@@ -326,6 +341,7 @@ impl ExtendedQueryHandler for TracedService {
             .clone()
             .unwrap_or_else(|| DEFAULT_NAME.to_owned());
         let res = stmtctl::run(pid, timeout, self._on_execute(client, message)).await;
+        self.end_of_message(client);
         if res.is_err() {
             // The portal's stream was dropped mid-way: a later Execute must
             // not find a half-consumed portal.

@@ -2759,9 +2759,10 @@ impl WriteBuffer {
     pub async fn flush_now(&self) -> Result<()> {
         let _guard = self.flush_lock.lock().await;
         // A wire statement that fences on the buffer may be interrupted
-        // while it waits for the lock, never once it flushes rows other
-        // sessions were already acked for (stmtctl.rs).
-        crate::stmtctl::enter_commit();
+        // while it waits for the lock, never while it flushes rows other
+        // sessions were already acked for (stmtctl.rs). The mark ends with
+        // the flush: the fencing statement itself stays bounded.
+        let _commit = crate::stmtctl::commit_scope();
         self.gc_flushed();
         let uncertain: Vec<_> = self
             .uncertain

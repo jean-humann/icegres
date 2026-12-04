@@ -334,6 +334,131 @@ impl OverwriteEngine {
     }
 }
 
+#[cfg(test)]
+impl OverwriteEngine {
+    /// An engine for in-process wire tests that DO commit: through `url`,
+    /// a [`test_commit_server`].
+    pub(crate) fn for_tests_at(catalog: Arc<dyn Catalog>, url: String) -> Self {
+        OverwriteEngine {
+            catalog_uri: url,
+            ..Self::for_tests(catalog, false)
+        }
+    }
+}
+
+/// A scripted Iceberg REST commit endpoint for wire tests: it answers the
+/// next `conflicts` commits 409 (after `conflict_delay_ms`, running
+/// `on_conflict` first), and publishes every other one into `catalog` (the
+/// way a REST catalog would) before answering 200.
+#[cfg(test)]
+pub(crate) mod test_commit_server {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Default)]
+    pub(crate) struct Script {
+        pub conflicts: AtomicU32,
+        pub conflict_delay_ms: AtomicU64,
+        pub on_conflict: Option<Box<dyn Fn() + Send + Sync>>,
+        /// Commits answered so far (409s included).
+        pub requests: AtomicU32,
+    }
+
+    /// Start the endpoint; returns its base URL.
+    pub(crate) async fn start(catalog: Arc<dyn Catalog>, script: Arc<Script>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(serve(socket, catalog.clone(), script.clone()));
+            }
+        });
+        url
+    }
+
+    async fn serve(
+        mut socket: tokio::net::TcpStream,
+        catalog: Arc<dyn Catalog>,
+        script: Arc<Script>,
+    ) {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 4096];
+        let (offset, length) = loop {
+            let Ok(n) = socket.read(&mut buf).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |v| v.trim().parse().unwrap());
+                break (end + 4, length);
+            }
+        };
+        while bytes.len() < offset + length {
+            let Ok(n) = socket.read(&mut buf).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        script.requests.fetch_add(1, Ordering::SeqCst);
+        let conflict = script
+            .conflicts
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        let status = if conflict {
+            if let Some(hook) = &script.on_conflict {
+                hook();
+            }
+            let delay = script.conflict_delay_ms.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            "409 Conflict"
+        } else {
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes[offset..offset + length]).unwrap();
+            let changes = body
+                .get("table-changes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_else(|| vec![body]);
+            for change in changes {
+                let request: CommitTableRequest = serde_json::from_value(change).unwrap();
+                let table = catalog
+                    .load_table(request.identifier.as_ref().unwrap())
+                    .await
+                    .unwrap();
+                for requirement in &request.requirements {
+                    requirement.check(Some(table.metadata())).unwrap();
+                }
+                let mut builder = table.metadata().clone().into_builder(None);
+                for update in &request.updates {
+                    builder = update.clone().apply(builder).unwrap();
+                }
+                builder
+                    .build()
+                    .unwrap()
+                    .metadata
+                    .write_to(table.file_io(), table.metadata_location().unwrap())
+                    .await
+                    .unwrap();
+            }
+            "200 OK"
+        };
+        let response =
+            format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = socket.write_all(response.as_bytes()).await;
+    }
+}
+
 impl OverwriteEngine {
     /// Build an engine over an already-connected catalog, resolving the REST
     /// path prefix from `GET /v1/config?warehouse=...` (same handshake the
@@ -1492,13 +1617,17 @@ impl OverwriteEngine {
     ) -> Result<CommitOutcome> {
         // The commit point: from here the running wire statement finishes
         // and reports this outcome even past its deadline or a cancel
-        // (stmtctl.rs) — a commit is never abandoned in flight.
-        crate::stmtctl::enter_commit();
+        // (stmtctl.rs) — a commit is never abandoned in flight. The mark is
+        // kept once the commit applied or its outcome is unknown; dropping
+        // the scope on a definite refusal (409 before a retry, 4xx, no
+        // connection) makes the statement interruptible again.
+        let commit = crate::stmtctl::commit_scope();
         let response = self.http.post(url).json(&body).send().await;
         let reason = match response {
             Ok(response) => {
                 let status = response.status();
                 if status.is_success() {
+                    commit.keep();
                     return Ok(CommitOutcome::Committed);
                 }
                 let body = response.text().await.unwrap_or_default();
@@ -1517,6 +1646,8 @@ impl OverwriteEngine {
             }
             Err(error) => format!("commit response from {url} failed: {error}"),
         };
+        // Applied or unknown from here on: stay marked.
+        commit.keep();
         if self.reconcile_commits(requests).await {
             tracing::warn!(%url, "lost commit response reconciled through retained prepared snapshots");
             return Ok(CommitOutcome::Committed);

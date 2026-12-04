@@ -419,6 +419,8 @@ impl QueryParser for AsOfParser {
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
+        // `RESET statement_timeout` / `RESET ALL`, which the parser lacks.
+        let sql = crate::stmtctl::rewrite_reset(sql).unwrap_or(sql);
         match self.rewriter.rewrite(sql).await? {
             Some(rewritten) => self.inner.parse_sql(client, &rewritten, types).await,
             None => self.inner.parse_sql(client, sql, types).await,

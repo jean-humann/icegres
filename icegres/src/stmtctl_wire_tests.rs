@@ -4,6 +4,11 @@
 //!
 //! Every slow statement below is slow in EXECUTION (a large aggregation),
 //! not in planning, so a planning-only timeout cannot pass these tests.
+//!
+//! [`Server::start`] serves the timeout hooks alone; [`Server::start_full`]
+//! the server's whole hook chain, with a write buffer or without, and an
+//! engine that commits through a scripted REST endpoint
+//! (`overwrite::test_commit_server`).
 
 use super::*;
 
@@ -17,6 +22,8 @@ use iceberg::{
     Catalog, CatalogBuilder, Namespace, NamespaceIdent, TableCommit, TableCreation, TableIdent,
 };
 use tokio_postgres::error::SqlState;
+
+use crate::overwrite::test_commit_server::{self, Script};
 use tokio_postgres::{Client, NoTls};
 
 /// Runs for minutes without a deadline: ~1M groups over 2e9 generated rows.
@@ -25,11 +32,12 @@ const SLOW_SELECT: &str = "SELECT value % 1000003 AS k, count(*) AS c \
 
 /// A catalog whose table commits (`update_table`) wait `commit_delay_ms`
 /// before reaching the real catalog: the window in which a statement is
-/// past its commit point.
+/// past its commit point. Table loads wait `load_delay_ms` (a slow retry).
 #[derive(Debug)]
 struct SlowCommits {
     inner: Arc<dyn Catalog>,
     commit_delay_ms: AtomicU64,
+    load_delay_ms: AtomicU64,
 }
 
 #[async_trait]
@@ -74,6 +82,10 @@ impl Catalog for SlowCommits {
         self.inner.create_table(namespace, creation).await
     }
     async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
+        let delay = self.load_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         self.inner.load_table(table).await
     }
     async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
@@ -106,6 +118,19 @@ struct Server {
     port: u16,
     ctx: Arc<SessionContext>,
     slow: Arc<SlowCommits>,
+    /// The catalog under every wrapper (what the REST endpoint publishes to).
+    memory: Arc<dyn Catalog>,
+    /// [`Server::start_full`] only.
+    script: Arc<Script>,
+    buffer: Option<Arc<crate::buffer::WriteBuffer>>,
+}
+
+/// Which hooks the server runs.
+enum Chain {
+    /// The timeout hooks alone.
+    Timeout,
+    /// The server's whole chain, write buffer or not.
+    Full { buffered: bool },
 }
 
 impl Server {
@@ -113,6 +138,17 @@ impl Server {
     /// the server-wide statement deadline (`None` = read it from the
     /// environment, as the server does at boot).
     async fn start(namespace: &str, default_ms: Option<u64>) -> Self {
+        Self::start_chain(namespace, default_ms, Chain::Timeout).await
+    }
+
+    /// The server's whole hook chain over the same catalog stack; writes
+    /// commit through a scripted REST endpoint. A 409 from it also makes
+    /// every later table load take 5 s (a slow retry).
+    async fn start_full(namespace: &str, default_ms: Option<u64>, buffered: bool) -> Self {
+        Self::start_chain(namespace, default_ms, Chain::Full { buffered }).await
+    }
+
+    async fn start_chain(namespace: &str, default_ms: Option<u64>, chain: Chain) -> Self {
         let memory: Arc<dyn Catalog> = Arc::new(
             MemoryCatalogBuilder::default()
                 .load(
@@ -123,8 +159,9 @@ impl Server {
                 .unwrap(),
         );
         let slow = Arc::new(SlowCommits {
-            inner: memory,
+            inner: memory.clone(),
             commit_delay_ms: AtomicU64::new(0),
+            load_delay_ms: AtomicU64::new(0),
         });
         // The server's catalog stack: every write is a commit point.
         let catalog: Arc<dyn Catalog> =
@@ -152,20 +189,59 @@ impl Server {
             )
             .await
             .unwrap();
-        let ctx = Arc::new(
-            crate::context::build_session_context_with(catalog.clone(), Some(4), None, None, 0)
-                .await
-                .unwrap(),
-        );
         let hook_default = match default_ms {
             Some(ms) => ms,
             None => crate::stmtctl::env_default_ms().unwrap(),
         };
-        let hooks: Vec<Arc<dyn QueryHook>> = vec![
-            Arc::new(crate::stmtctl::StatementTimeoutHook::new(hook_default)),
-            Arc::new(SetShowHook),
-            Arc::new(crate::compat::InsertTagHook),
-        ];
+        let script = Arc::new(Script {
+            on_conflict: Some(Box::new({
+                let slow = slow.clone();
+                move || slow.load_delay_ms.store(5_000, Ordering::SeqCst)
+            })),
+            ..Script::default()
+        });
+        let url = test_commit_server::start(memory.clone(), script.clone()).await;
+        let engine = Arc::new(crate::overwrite::OverwriteEngine::for_tests_at(
+            catalog.clone(),
+            url,
+        ));
+        let buffer = match chain {
+            Chain::Full { buffered: true } => Some(Arc::new(
+                // No background flusher: only fences flush.
+                crate::buffer::WriteBuffer::new(catalog.clone(), engine.clone(), 3_600_000, None)
+                    .unwrap(),
+            )),
+            _ => None,
+        };
+        let ctx = Arc::new(
+            crate::context::build_session_context_with(
+                catalog.clone(),
+                Some(4),
+                buffer.clone(),
+                None,
+                0,
+            )
+            .await
+            .unwrap(),
+        );
+        let hooks: Vec<Arc<dyn QueryHook>> = match chain {
+            Chain::Timeout => vec![
+                Arc::new(crate::stmtctl::StatementTimeoutHook::new(hook_default)),
+                Arc::new(SetShowHook),
+                Arc::new(crate::compat::InsertTagHook),
+            ],
+            Chain::Full { .. } => crate::query_hooks(
+                engine,
+                Arc::new(TxnRegistry::new()),
+                catalog.clone(),
+                buffer.clone(),
+                false,
+                false,
+                None,
+                false,
+                hook_default,
+            ),
+        };
         let mut service = crate::traced::TracedService::new(
             Arc::new(DfSessionService::new_with_hooks(ctx.clone(), hooks)),
             catalog,
@@ -191,7 +267,24 @@ impl Server {
                 });
             }
         });
-        Self { port, ctx, slow }
+        Self {
+            port,
+            ctx,
+            slow,
+            memory,
+            script,
+            buffer,
+        }
+    }
+
+    /// The table's current snapshot, read past every wrapper.
+    async fn snapshot_id(&self, namespace: &str) -> Option<i64> {
+        self.memory
+            .load_table(&TableIdent::from_strs([namespace, "t"]).unwrap())
+            .await
+            .unwrap()
+            .metadata()
+            .current_snapshot_id()
     }
 
     async fn connect(&self) -> Client {
@@ -251,6 +344,23 @@ async fn shown_timeout(client: &Client) -> String {
             _ => None,
         })
         .expect("one row")
+}
+
+/// Run a `COPY … TO STDOUT` to its end.
+async fn copy_out_all(client: &Client, sql: &str) -> Result<(), tokio_postgres::Error> {
+    let stream = client.copy_out(sql).await?;
+    futures::pin_mut!(stream);
+    while let Some(chunk) = stream.next().await {
+        chunk?;
+    }
+    Ok(())
+}
+
+fn assert_sqlstate(err: &tokio_postgres::Error, code: &SqlState) {
+    let db = err
+        .as_db_error()
+        .unwrap_or_else(|| panic!("expected a server error, got {err:?}"));
+    assert_eq!(db.code(), code, "{db:?}");
 }
 
 const BY_TIMEOUT: &str = "canceling statement due to statement timeout";
@@ -487,4 +597,295 @@ async fn writes_are_interrupted_only_before_their_commit() {
         .unwrap()
         .get(0);
     assert_eq!(sum, 6, "exactly rows 1, 2 and 3, each once");
+}
+
+/// A fence flush (here before a COPY) is a commit point only while it
+/// flushes: the statement that fenced keeps its deadline, and the flushed
+/// rows stay committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fence_flush_does_not_shield_the_statement_that_fenced() {
+    let ns = "stmt_fence";
+    let server = Server::start_full(ns, Some(0), true).await;
+    let client = server.connect().await;
+    client
+        .simple_query(&format!("INSERT INTO {ns}.t VALUES (1, 1), (2, 2)"))
+        .await
+        .unwrap();
+    let buffer = server.buffer.clone().unwrap();
+    assert!(buffer.has_pending(), "the INSERT was acked from the buffer");
+    assert_eq!(server.snapshot_id(ns).await, None);
+
+    client
+        .simple_query("SET statement_timeout = 300")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        copy_out_all(&client, &format!("COPY ({SLOW_SELECT}) TO STDOUT")),
+    )
+    .await
+    .expect("the deadline must end the COPY after its fence flush")
+    .unwrap_err();
+    assert_canceled(&err, BY_TIMEOUT);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+    server.assert_pool_drains().await;
+
+    assert!(!buffer.has_pending(), "the fence flushed the buffer");
+    assert!(
+        server.snapshot_id(ns).await.is_some(),
+        "the flushed rows are committed"
+    );
+    let client = server.connect().await;
+    assert_eq!(count(&client, ns).await, 2);
+}
+
+/// A commit answered 409 was not applied: the statement is interruptible
+/// again, so its retry (here a 5 s table reload) stays under the deadline,
+/// and nothing is committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conflicted_commit_does_not_shield_its_retry() {
+    let ns = "stmt_conflict";
+    let server = Server::start_full(ns, Some(0), true).await;
+    let client = server.connect().await;
+    client
+        .simple_query(&format!("INSERT INTO {ns}.t VALUES (1, 1), (2, 2)"))
+        .await
+        .unwrap();
+    server.buffer.as_ref().unwrap().flush_now().await.unwrap();
+    let before = server.snapshot_id(ns).await;
+    assert!(before.is_some());
+    let requests = server.script.requests.load(Ordering::SeqCst);
+
+    // The deadline expires while the commit is in flight (the 409 takes
+    // 500 ms); the retry's reload would take 5 s.
+    server.script.conflicts.store(1, Ordering::SeqCst);
+    server.script.conflict_delay_ms.store(500, Ordering::SeqCst);
+    client
+        .simple_query("SET statement_timeout = 300")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.simple_query(&format!("DELETE FROM {ns}.t WHERE k = 1")),
+    )
+    .await
+    .expect("the DELETE must end")
+    .unwrap_err();
+    assert_canceled(&err, BY_TIMEOUT);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+    assert_eq!(
+        server.script.requests.load(Ordering::SeqCst),
+        requests + 1,
+        "the 409 was the only commit sent"
+    );
+    assert_eq!(server.snapshot_id(ns).await, before, "nothing committed");
+
+    server.slow.load_delay_ms.store(0, Ordering::SeqCst);
+    client
+        .simple_query("SET statement_timeout = 0")
+        .await
+        .unwrap();
+    assert_eq!(count(&client, ns).await, 2);
+}
+
+/// Each statement of a simple-query string gets its own deadline and starts
+/// unmarked: an INSERT that committed does not shield the SELECT after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_insert_does_not_shield_the_rest_of_its_string() {
+    let ns = "stmt_string";
+    let server = Server::start_full(ns, Some(0), false).await;
+    let client = server.connect().await;
+    client
+        .simple_query("SET statement_timeout = 300")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.simple_query(&format!("INSERT INTO {ns}.t VALUES (3, 3); {SLOW_SELECT}")),
+    )
+    .await
+    .expect("the deadline must end the SELECT")
+    .unwrap_err();
+    assert_canceled(&err, BY_TIMEOUT);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+    server.assert_pool_drains().await;
+    client
+        .simple_query("SET statement_timeout = 0")
+        .await
+        .unwrap();
+    assert_eq!(count(&client, ns).await, 1, "the INSERT committed");
+}
+
+/// A `SET statement_timeout` applies to the rest of its own string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_set_applies_to_the_rest_of_its_string() {
+    let server = Server::start_full("stmt_string_set", Some(0), false).await;
+    let client = server.connect().await;
+    let started = Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.simple_query(&format!("SET statement_timeout = 200; {SLOW_SELECT}")),
+    )
+    .await
+    .expect("the SET must bound the SELECT after it")
+    .unwrap_err();
+    assert_canceled(&err, BY_TIMEOUT);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    server.assert_pool_drains().await;
+    assert_eq!(shown_timeout(&client).await, "200ms");
+}
+
+/// `SET LOCAL statement_timeout` lasts until the transaction ends, on both
+/// protocols; outside a transaction block, until the end of its string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_local_lasts_until_the_transaction_ends() {
+    let server = Server::start_full("stmt_local", Some(0), false).await;
+    let mut client = server.connect().await;
+    client
+        .simple_query("SET statement_timeout = '5s'")
+        .await
+        .unwrap();
+
+    // Rolled back after an interrupted statement.
+    client.simple_query("BEGIN").await.unwrap();
+    client
+        .simple_query("SET LOCAL statement_timeout = 200")
+        .await
+        .unwrap();
+    assert_eq!(shown_timeout(&client).await, "200ms");
+    let started = Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(10), client.simple_query(SLOW_SELECT))
+        .await
+        .expect("SET LOCAL must bound the SELECT")
+        .unwrap_err();
+    assert_canceled(&err, BY_TIMEOUT);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    server.assert_pool_drains().await;
+    client.simple_query("ROLLBACK").await.unwrap();
+    assert_eq!(shown_timeout(&client).await, "5s");
+
+    // Committed; DEFAULT = the server default (0 here).
+    client.simple_query("BEGIN").await.unwrap();
+    client
+        .simple_query("SET LOCAL statement_timeout TO DEFAULT")
+        .await
+        .unwrap();
+    assert_eq!(shown_timeout(&client).await, "0");
+    client.simple_query("COMMIT").await.unwrap();
+    assert_eq!(shown_timeout(&client).await, "5s");
+
+    // In one string: up to the COMMIT that ends it.
+    let shown = client
+        .simple_query("BEGIN; SET LOCAL statement_timeout = 100; COMMIT; SHOW statement_timeout")
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
+            _ => None,
+        });
+    assert_eq!(shown.as_deref(), Some("5s"));
+
+    // Outside a transaction block: the rest of its string, then gone.
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.simple_query(&format!("SET LOCAL statement_timeout = 200; {SLOW_SELECT}")),
+    )
+    .await
+    .expect("SET LOCAL must bound the rest of its string")
+    .unwrap_err();
+    assert_canceled(&err, BY_TIMEOUT);
+    server.assert_pool_drains().await;
+    assert_eq!(shown_timeout(&client).await, "5s");
+    client
+        .simple_query("SET LOCAL statement_timeout = 200")
+        .await
+        .unwrap();
+    assert_eq!(shown_timeout(&client).await, "5s");
+
+    // Extended protocol inside a driver transaction.
+    let txn = client.transaction().await.unwrap();
+    txn.execute("SET LOCAL statement_timeout = 300", &[])
+        .await
+        .unwrap();
+    let shown = txn
+        .simple_query("SHOW statement_timeout")
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
+            _ => None,
+        });
+    assert_eq!(shown.as_deref(), Some("300ms"));
+    txn.commit().await.unwrap();
+    assert_eq!(shown_timeout(&client).await, "5s");
+
+    // A session SET inside the transaction replaces the SET LOCAL.
+    client.simple_query("BEGIN").await.unwrap();
+    client
+        .simple_query("SET LOCAL statement_timeout = 100")
+        .await
+        .unwrap();
+    client
+        .simple_query("SET statement_timeout = '2s'")
+        .await
+        .unwrap();
+    assert_eq!(shown_timeout(&client).await, "2s");
+    client.simple_query("COMMIT").await.unwrap();
+    assert_eq!(shown_timeout(&client).await, "2s");
+}
+
+/// `RESET statement_timeout` returns to the server default on both
+/// protocols; `RESET ALL` and `DISCARD ALL` reset it too, then report that
+/// they cannot reset the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reset_and_discard_return_to_the_server_default() {
+    let server = Server::start_full("stmt_reset", Some(1_500), false).await;
+    let client = server.connect().await;
+    let set = || async {
+        client
+            .simple_query("SET statement_timeout = 200")
+            .await
+            .unwrap();
+        assert_eq!(shown_timeout(&client).await, "200ms");
+    };
+
+    set().await;
+    client
+        .simple_query("RESET statement_timeout")
+        .await
+        .unwrap();
+    assert_eq!(shown_timeout(&client).await, "1500ms");
+
+    set().await;
+    client
+        .execute("reset STATEMENT_TIMEOUT;", &[])
+        .await
+        .unwrap();
+    assert_eq!(shown_timeout(&client).await, "1500ms");
+
+    set().await;
+    let err = client.simple_query("RESET ALL").await.unwrap_err();
+    assert_sqlstate(&err, &SqlState::FEATURE_NOT_SUPPORTED);
+    assert_eq!(shown_timeout(&client).await, "1500ms");
+
+    set().await;
+    let err = client.simple_query("DISCARD ALL").await.unwrap_err();
+    assert_sqlstate(&err, &SqlState::FEATURE_NOT_SUPPORTED);
+    assert_eq!(shown_timeout(&client).await, "1500ms");
+
+    set().await;
+    let err = client.execute("DISCARD ALL", &[]).await.unwrap_err();
+    assert_sqlstate(&err, &SqlState::FEATURE_NOT_SUPPORTED);
+    assert_eq!(shown_timeout(&client).await, "1500ms");
+
+    // Any other RESET is still unknown to the parser.
+    assert!(client.simple_query("RESET search_path").await.is_err());
 }

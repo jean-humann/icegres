@@ -1639,6 +1639,10 @@ async fn run_serve(opts: &CatalogOpts, host: &str, port: u16, serve_opts: ServeO
 }
 
 /// The icegres query-hook chain, in order:
+/// 0. [`stmtctl::StatementBoundaryHook`] — never answers; restarts the
+///    statement deadline before each statement of a simple-query string.
+///    Then the observe-only `MetricsHook` and the read-only / authz /
+///    constraint gates.
 /// 1. [`buffer::BufferHook`] (only with `--write-buffer-ms > 0`) — buffered
 ///    autocommit INSERT ack, keyed tail UPDATE/DELETE ack (Phase 2: exact-PK
 ///    statements on `icegres.tail-upsert` tables with a durable tail), and
@@ -1659,8 +1663,9 @@ async fn run_serve(opts: &CatalogOpts, host: &str, port: u16, serve_opts: ServeO
 ///    also PK-enforced autocommit INSERT. Replaces the upstream
 ///    `TransactionStatementHook`, whose BEGIN/COMMIT were accepted but
 ///    non-transactional.
-/// 5. [`stmtctl::StatementTimeoutHook`] — `SET`/`SHOW statement_timeout`
-///    (the whole-statement deadline the wire handlers enforce), ahead of
+/// 5. [`stmtctl::StatementTimeoutHook`] — `SET [LOCAL]`/`SHOW
+///    statement_timeout` and its part of `DISCARD ALL` (the whole-statement
+///    deadline the wire handlers enforce), ahead of
 ///    upstream's handling, which bounded planning only. Then `SetShowHook`,
 ///    upstream SET/SHOW handling for every other setting.
 /// 6. [`dml::DmlHook`] — autocommit copy-on-write UPDATE/DELETE.
@@ -1687,7 +1692,12 @@ fn query_hooks(
     plan_cache: bool,
     statement_timeout_ms: u64,
 ) -> Vec<Arc<dyn QueryHook>> {
-    let mut hooks: Vec<Arc<dyn QueryHook>> = Vec::with_capacity(8);
+    let mut hooks: Vec<Arc<dyn QueryHook>> = Vec::with_capacity(16);
+    // Never answers: restarts the statement deadline at each statement of a
+    // simple-query string (stmtctl.rs). First so it sees every statement.
+    hooks.push(Arc::new(stmtctl::StatementBoundaryHook::new(
+        statement_timeout_ms,
+    )));
     // Observe-only: count every wire statement (falls through, never changes
     // behavior). First so it sees all statements including denied ones.
     hooks.push(Arc::new(metrics::MetricsHook));
