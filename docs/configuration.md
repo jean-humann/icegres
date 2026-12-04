@@ -325,6 +325,20 @@ match `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}` and a branch `[A-Za-z0-9][A-Za-z0-9_-]{0
 (`<db>`, `<db>@<branch>` or `<db>:ro`); anything else gets 3D000 before a
 compute is touched.
 
+icegresd routes `CancelRequest`: it records the backend key each spliced
+session received from its compute and forwards a cancel only to the compute
+holding the session with that exact pid and secret. Any other cancel is
+dropped without a reply. Keys pass through unchanged, so a client can only
+cancel a statement whose secret it holds. A cancel is not authenticated, as
+in PostgreSQL: with an auth file it is relayed before any SCRAM exchange,
+never counts toward the per-IP backoff, and gets the same 15 s. A session
+icegresd authenticated to the compute is routable like any other, and a
+cancel that arrives over `--max-connections` is still relayed, with no 53300
+reply. In Kubernetes mode the
+recorded address is the compute Service; with more than one compute replica
+behind that Service, a cancel can reach a pod that does not hold the session
+and is then ignored there.
+
 ## Quorum acceptor daemon — `icekeeperd serve`
 
 The consensus acceptor for `--tail-quorum` / `--lease-quorum`. Plain TCP, no

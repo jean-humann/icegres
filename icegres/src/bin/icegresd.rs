@@ -11,7 +11,7 @@
 //!   running, it spawns `icegres serve --idle-shutdown-secs N`, polls the
 //!   compute's TCP port until it accepts (the icegres listener binds only
 //!   after the catalog session is fully built, so accept == ready), then
-//!   splices bytes both ways (`tokio::io::copy_bidirectional`). The compute
+//!   splices bytes both ways (see `splice`). The compute
 //!   exiting cleanly after `N` idle seconds is the scale-to-zero half;
 //!   icegresd re-spawning it on the next connection completes the loop.
 //!   First-connection-after-idle latency = compute cold start + splice
@@ -174,10 +174,26 @@
 //!
 //! # What it deliberately does not do
 //!
-//! * `CancelRequest` (a separate TCP connection carrying a backend key) is
-//!   not routed — icegresd does not track backend keys, so query
-//!   cancellation through the proxy is dropped (connect directly to the
-//!   compute port for that).
+//! * `CancelRequest` is routed, never broadcast. Each spliced session's
+//!   backend key — the BackendKeyData the compute sent in its startup
+//!   replies (read as they are relayed on the direct path, from the cached
+//!   greeting on the warm path) — maps to the compute address holding that
+//!   session, for as long as the splice lives. A CancelRequest (its own TCP
+//!   connection) is forwarded verbatim only to the compute owning that
+//!   EXACT `(pid, secret)` pair; any other request is dropped without a
+//!   reply, as PostgreSQL does, and the compute checks the secret again.
+//!   Keys are passed through unchanged, so a client cannot cancel another
+//!   session's statement without that session's secret. In Kubernetes mode
+//!   the address is the Service's: with more than one compute replica
+//!   behind it a cancel can land on a pod that does not hold the session,
+//!   where it is ignored. With `ICEGRES_AUTH_FILE` set, a CancelRequest is
+//!   still not authenticated (its secret is the credential, as in
+//!   PostgreSQL): it is relayed before any SCRAM exchange, never counts
+//!   toward the per-IP failure backoff, and is bounded by the same 15 s
+//!   deadline. The key is read the same way when icegresd authenticates to
+//!   the compute for the client, since the compute sends it after
+//!   AuthenticationOk. A cancel arriving over `--max-connections` is relayed
+//!   the same way, with no 53300 reply.
 //! * No config file: computes inherit icegresd's environment, so all
 //!   `ICEGRES_*` variables (catalog, S3, auth file, write buffer, health
 //!   port, ...) apply to every compute it spawns; `--host/--port/--branch/
@@ -211,7 +227,7 @@ mod quorum;
 mod segment;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -220,7 +236,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _, Result};
 use clap::{Args, Parser, Subcommand};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tracing::{error, info, warn};
@@ -525,6 +541,8 @@ struct SlotState {
 struct WarmConn {
     stream: TcpStream,
     greeting: Vec<u8>,
+    /// The session's BackendKeyData, from the greeting (cancel routing).
+    backend_key: Option<BackendKey>,
     /// Slot generation at warm time; a conn from a superseded compute
     /// process is discarded at handout.
     generation: u64,
@@ -1296,13 +1314,24 @@ async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream, peer: IpAddr)
     // proven who it is holds a --max-connections permit for at most this
     // long (startup packet, throttle backoff and SCRAM exchange together).
     let auth_deadline = tokio::time::Instant::now() + CLIENT_AUTH_TIMEOUT;
-    let startup = match tokio::time::timeout_at(auth_deadline, read_startup(&mut client)).await {
+    let preamble = match tokio::time::timeout_at(auth_deadline, read_startup(&mut client)).await {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             send_pg_error(&mut client, "08P01", &format!("icegresd: {e}")).await;
             return Err(e);
         }
         Err(_) => bail!("timed out waiting for the client startup message"),
+    };
+    let startup = match preamble {
+        Preamble::Startup(s) => s,
+        Preamble::Cancel { raw, key } => {
+            // A CancelRequest is not authenticated (its secret is the
+            // credential) and gets no reply: relay it before any SCRAM
+            // exchange, without touching the auth throttle, within the same
+            // deadline. The client just sees the close.
+            let _ = tokio::time::timeout_at(auth_deadline, relay_cancel(&raw, &key)).await;
+            return Ok(());
+        }
     };
 
     if !daemon.is_leader() {
@@ -1423,7 +1452,7 @@ async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream, peer: IpAddr)
     }
     slot.pool.touch();
 
-    let (mut compute, pooled) = match warm {
+    let (mut compute, pooled, key_source) = match warm {
         Some(w) => {
             // Warm path: the backend session already exists; bring the
             // client to ReadyForQuery by replaying the cached greeting.
@@ -1432,7 +1461,7 @@ async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream, peer: IpAddr)
                 .await
                 .context("failed to replay the cached backend greeting to the client")?;
             slot.pool.handouts.fetch_add(1, Ordering::SeqCst);
-            (w.stream, true)
+            (w.stream, true, KeySource::Known(w.backend_key))
         }
         None => {
             let compute_addr = format!("{}:{}", daemon.args.compute_host, port);
@@ -1459,12 +1488,19 @@ async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream, peer: IpAddr)
             // the same credentials to the compute. Whatever the compute
             // answers instead (an error, or AuthenticationOk from a compute
             // without an auth file) goes to the client before the splice.
+            // `authenticate_upstream` reads whole messages and nothing more,
+            // so the rest of the startup replies, BackendKeyData included,
+            // still reach the splice's key scan; its reply is scanned too.
+            let mut relayed = Vec::new();
             if let Some(password) = &upstream_password {
                 match proxy_auth::authenticate_upstream(&mut compute, password).await {
-                    Ok(reply) => client
-                        .write_all(&reply)
-                        .await
-                        .context("failed to forward the compute's reply")?,
+                    Ok(reply) => {
+                        client
+                            .write_all(&reply)
+                            .await
+                            .context("failed to forward the compute's reply")?;
+                        relayed = reply;
+                    }
                     Err(e) => {
                         send_pg_error(
                             &mut client,
@@ -1477,7 +1513,8 @@ async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream, peer: IpAddr)
                 }
             }
             slot.pool.direct.fetch_add(1, Ordering::SeqCst);
-            (compute, false)
+            // The key arrives in the compute's startup replies (splice).
+            (compute, false, KeySource::Startup { relayed })
         }
     };
 
@@ -1491,7 +1528,7 @@ async fn handle_client(daemon: Arc<Daemon>, mut client: TcpStream, peer: IpAddr)
     }
     slot.active.fetch_add(1, Ordering::SeqCst);
     daemon.write_status();
-    let res = tokio::io::copy_bidirectional(&mut client, &mut compute).await;
+    let res = splice(&mut client, &mut compute, key_source).await;
     slot.active.fetch_sub(1, Ordering::SeqCst);
     // A backend connection is NEVER returned to the pool: this client's
     // session state (SET, prepared statements, transactions) dies with it.
@@ -1516,10 +1553,213 @@ struct Startup {
     has_options: bool,
 }
 
+/// What a fresh client connection asked for.
+enum Preamble {
+    /// A session: route it.
+    Startup(Startup),
+    /// A CancelRequest for a running session: `raw` is the packet as the
+    /// client sent it (length prefix included), forwarded verbatim.
+    Cancel { raw: Vec<u8>, key: BackendKey },
+}
+
+/// A compute session's backend key, as its BackendKeyData carried it:
+/// pid, then a 4..=256-byte secret (4 bytes in protocol 3.0).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BackendKey {
+    pid: i32,
+    secret: Vec<u8>,
+}
+
+impl BackendKey {
+    /// Parse the body of a BackendKeyData message or the tail of a
+    /// CancelRequest (both are pid then secret).
+    fn from_body(body: &[u8]) -> Option<Self> {
+        if !(8..=4 + 256).contains(&body.len()) {
+            return None;
+        }
+        Some(Self {
+            pid: i32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+            secret: body[4..].to_vec(),
+        })
+    }
+}
+
+/// Spliced sessions by backend key → the compute address holding each,
+/// tagged with a registration id so a dropped route only removes itself.
+fn cancel_routes() -> &'static Mutex<HashMap<BackendKey, (SocketAddr, u64)>> {
+    static ROUTES: std::sync::OnceLock<Mutex<HashMap<BackendKey, (SocketAddr, u64)>>> =
+        std::sync::OnceLock::new();
+    ROUTES.get_or_init(Default::default)
+}
+
+/// A session's entry in [`cancel_routes`], removed when the splice ends.
+struct CancelRoute {
+    key: BackendKey,
+    id: u64,
+}
+
+impl CancelRoute {
+    fn register(key: BackendKey, compute: SocketAddr) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        cancel_routes()
+            .lock()
+            .expect("cancel routes poisoned")
+            .insert(key.clone(), (compute, id));
+        Self { key, id }
+    }
+}
+
+impl Drop for CancelRoute {
+    fn drop(&mut self) {
+        let mut routes = cancel_routes().lock().expect("cancel routes poisoned");
+        if routes.get(&self.key).is_some_and(|(_, id)| *id == self.id) {
+            routes.remove(&self.key);
+        }
+    }
+}
+
+/// Forward a CancelRequest to the compute holding the session it names —
+/// only on an exact `(pid, secret)` match; anything else is dropped
+/// silently. The compute checks the secret again and answers nothing.
+async fn relay_cancel(raw: &[u8], key: &BackendKey) {
+    let target = cancel_routes()
+        .lock()
+        .expect("cancel routes poisoned")
+        .get(key)
+        .map(|(addr, _)| *addr);
+    let Some(addr) = target else {
+        info!("cancel request for no live proxied session; ignored");
+        return;
+    };
+    let forwarded = async {
+        let mut compute = TcpStream::connect(addr).await?;
+        compute.write_all(raw).await?;
+        compute.shutdown().await
+    };
+    match tokio::time::timeout(Duration::from_secs(5), forwarded).await {
+        Ok(Ok(())) => info!(%addr, "cancel request relayed to the compute"),
+        Ok(Err(e)) => warn!(%addr, "cancel request relay failed: {e}"),
+        Err(_) => warn!(%addr, "cancel request relay timed out"),
+    }
+}
+
+/// Where `splice` gets the session's backend key from.
+enum KeySource {
+    /// Warm path: the key the cached greeting carried (already replayed).
+    Known(Option<BackendKey>),
+    /// Direct path: the compute's startup replies, read as they are relayed.
+    /// `relayed` holds the whole messages icegresd already read from the
+    /// compute and forwarded itself (the reply `authenticate_upstream`
+    /// returned); they are scanned first, so the startup phase is walked
+    /// from its first message whichever side forwarded it.
+    Startup { relayed: Vec<u8> },
+}
+
+/// Splice client <-> compute like `copy_bidirectional` (each direction
+/// copies until EOF, then shuts the other side's write half), while the
+/// compute's startup replies are read on their way to the client for the
+/// session's backend key (see [`KeySource`]). The session is routable for
+/// cancels until the compute side ends.
+async fn splice(
+    client: &mut TcpStream,
+    compute: &mut TcpStream,
+    source: KeySource,
+) -> std::io::Result<()> {
+    let compute_addr = compute.peer_addr().ok();
+    let (mut client_rd, mut client_wr) = client.split();
+    let (mut compute_rd, mut compute_wr) = compute.split();
+    let up = async {
+        tokio::io::copy(&mut client_rd, &mut compute_wr).await?;
+        compute_wr.shutdown().await
+    };
+    let down = async {
+        let key = match source {
+            KeySource::Known(k) => k,
+            KeySource::Startup { relayed } => {
+                relay_startup(relayed, &mut compute_rd, &mut client_wr).await?
+            }
+        };
+        let _route = key
+            .zip(compute_addr)
+            .map(|(k, addr)| CancelRoute::register(k, addr));
+        tokio::io::copy(&mut compute_rd, &mut client_wr).await?;
+        client_wr.shutdown().await
+    };
+    tokio::try_join!(up, down).map(|_| ())
+}
+
+/// Relay the compute's startup replies to the client unchanged until the
+/// startup phase ends (ReadyForQuery or an ErrorResponse), returning the
+/// BackendKeyData among them. `relayed` = startup replies the client
+/// already has, scanned but not sent again. Every byte is forwarded as soon
+/// as it is read; framing that does not parse just ends the sniffing early.
+async fn relay_startup<R, W>(
+    relayed: Vec<u8>,
+    from: &mut R,
+    to: &mut W,
+) -> std::io::Result<Option<BackendKey>>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut pending = relayed;
+    let mut key = None;
+    match scan_startup(&pending, &mut key) {
+        StartupScan::Done => return Ok(key),
+        StartupScan::Consumed(n) => {
+            pending.drain(..n);
+        }
+    }
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        let n = from.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(key);
+        }
+        to.write_all(&chunk[..n]).await?;
+        pending.extend_from_slice(&chunk[..n]);
+        match scan_startup(&pending, &mut key) {
+            StartupScan::Done => return Ok(key),
+            StartupScan::Consumed(n) => {
+                pending.drain(..n);
+            }
+        }
+    }
+}
+
+enum StartupScan {
+    /// The startup phase is over (or unparsable).
+    Done,
+    /// This many leading bytes were whole messages; the rest is partial.
+    Consumed(usize),
+}
+
+/// Walk the whole backend messages in `buf`, picking up BackendKeyData.
+fn scan_startup(buf: &[u8], key: &mut Option<BackendKey>) -> StartupScan {
+    let mut off = 0;
+    while let Some(hdr) = buf.get(off..off + 5) {
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        if !(4..=256 * 1024).contains(&len) {
+            return StartupScan::Done;
+        }
+        let Some(body) = buf.get(off + 5..off + 1 + len) else {
+            break;
+        };
+        match hdr[0] {
+            b'K' => *key = BackendKey::from_body(body),
+            b'Z' | b'E' => return StartupScan::Done,
+            _ => {}
+        }
+        off += 1 + len;
+    }
+    StartupScan::Consumed(off)
+}
+
 /// Read the pgwire preamble from a fresh client connection, answering
 /// SSLRequest/GSSENCRequest with `N` (plaintext only at the proxy), until
-/// the protocol-3 StartupMessage arrives.
-async fn read_startup(client: &mut TcpStream) -> Result<Startup> {
+/// the protocol-3 StartupMessage — or a CancelRequest — arrives.
+async fn read_startup(client: &mut TcpStream) -> Result<Preamble> {
     loop {
         let mut lenb = [0u8; 4];
         client
@@ -1543,7 +1783,13 @@ async fn read_startup(client: &mut TcpStream) -> Result<Startup> {
                 client.write_all(b"N").await?;
             }
             CANCEL_REQUEST => {
-                bail!("CancelRequest is not routed by icegresd (no backend-key tracking)");
+                let Some(key) = BackendKey::from_body(&payload[4..]) else {
+                    bail!("malformed CancelRequest");
+                };
+                let mut raw = Vec::with_capacity(len);
+                raw.extend_from_slice(&lenb);
+                raw.extend_from_slice(&payload);
+                return Ok(Preamble::Cancel { raw, key });
             }
             _ if code >> 16 == 3 => {
                 let mut database = None;
@@ -1565,12 +1811,12 @@ async fn read_startup(client: &mut TcpStream) -> Result<Startup> {
                 let mut raw = Vec::with_capacity(len);
                 raw.extend_from_slice(&lenb);
                 raw.extend_from_slice(&payload);
-                return Ok(Startup {
+                return Ok(Preamble::Startup(Startup {
                     raw,
                     database,
                     user,
                     has_options,
-                });
+                }));
             }
             _ => bail!("unsupported protocol version {code} (icegresd speaks pgwire 3.x)"),
         }
@@ -2591,6 +2837,7 @@ async fn warm_one(
     // First message MUST be AuthenticationOk (type 'R', code 0) — anything
     // else means the compute wants an auth exchange we cannot cache.
     let mut greeting: Vec<u8> = Vec::with_capacity(512);
+    let mut backend_key = None;
     let mut first = true;
     loop {
         let mut hdr = [0u8; 5];
@@ -2631,6 +2878,9 @@ async fn warm_one(
                 String::from_utf8_lossy(&payload)
             )));
         }
+        if ty == b'K' {
+            backend_key = BackendKey::from_body(&payload);
+        }
         greeting.extend_from_slice(&hdr);
         greeting.extend_from_slice(&payload);
         if greeting.len() > 256 * 1024 {
@@ -2645,6 +2895,7 @@ async fn warm_one(
     Ok(WarmConn {
         stream,
         greeting,
+        backend_key,
         generation,
     })
 }
@@ -2754,9 +3005,15 @@ const REJECTING_MAX: usize = 64;
 
 /// Answer a client refused by --max-connections like PostgreSQL does: read
 /// its startup packet (answering SSLRequest with `N`) so libpq shows the
-/// message, then 53300.
+/// message, then 53300. A CancelRequest is relayed instead, without a reply.
 async fn reject_overloaded(mut client: TcpStream, _slot: tokio::sync::OwnedSemaphorePermit) {
-    let _ = tokio::time::timeout(Duration::from_secs(2), read_startup(&mut client)).await;
+    let preamble = tokio::time::timeout(Duration::from_secs(2), read_startup(&mut client)).await;
+    if let Ok(Ok(Preamble::Cancel { raw, key })) = preamble {
+        // A cancel gets no reply, over the cap or not, and relaying it can
+        // only shed load: it stops a statement on a session already admitted.
+        let _ = tokio::time::timeout(Duration::from_secs(2), relay_cancel(&raw, &key)).await;
+        return;
+    }
     send_pg_error(&mut client, "53300", "sorry, too many clients already").await;
 }
 
@@ -2889,6 +3146,354 @@ mod tests {
             );
         }
         assert!(route_database(Some(&format!("{long}@dev")), false).is_err());
+    }
+
+    // -------- CancelRequest routing --------
+
+    fn backend_msg(ty: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![ty];
+        m.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        m.extend_from_slice(body);
+        m
+    }
+
+    fn key_body(pid: i32, secret: &[u8]) -> Vec<u8> {
+        let mut b = pid.to_be_bytes().to_vec();
+        b.extend_from_slice(secret);
+        b
+    }
+
+    fn cancel_packet(pid: i32, secret: &[u8]) -> Vec<u8> {
+        let mut body = CANCEL_REQUEST.to_be_bytes().to_vec();
+        body.extend_from_slice(&key_body(pid, secret));
+        let mut p = ((body.len() + 4) as u32).to_be_bytes().to_vec();
+        p.extend_from_slice(&body);
+        p
+    }
+
+    /// AuthenticationOk, ParameterStatus, BackendKeyData, ReadyForQuery.
+    fn greeting(pid: i32, secret: &[u8]) -> Vec<u8> {
+        let mut g = backend_msg(b'R', &0u32.to_be_bytes());
+        g.extend(backend_msg(b'S', b"server_version\x0017.0\x00"));
+        g.extend(backend_msg(b'K', &key_body(pid, secret)));
+        g.extend(backend_msg(b'Z', b"I"));
+        g
+    }
+
+    #[test]
+    fn backend_key_parses_protocol_3_0_and_3_2_secrets() {
+        let k = BackendKey::from_body(&key_body(42, &[1, 2, 3, 4])).unwrap();
+        assert_eq!((k.pid, k.secret.as_slice()), (42, &[1u8, 2, 3, 4][..]));
+        let long = vec![7u8; 32];
+        assert_eq!(
+            BackendKey::from_body(&key_body(-1, &long)).unwrap().secret,
+            long
+        );
+        assert!(BackendKey::from_body(&[0, 0, 0, 1, 2, 3]).is_none());
+        assert!(BackendKey::from_body(&key_body(1, &[0u8; 257])).is_none());
+    }
+
+    #[test]
+    fn startup_scan_finds_the_key_across_partial_reads() {
+        let g = greeting(7, b"abcd");
+        // Fed one byte at a time, the scan must not lose framing.
+        let mut pending = Vec::new();
+        let mut key = None;
+        let mut done = false;
+        for b in &g {
+            pending.push(*b);
+            match scan_startup(&pending, &mut key) {
+                StartupScan::Done => {
+                    done = true;
+                    break;
+                }
+                StartupScan::Consumed(n) => {
+                    pending.drain(..n);
+                }
+            }
+        }
+        assert!(done, "ReadyForQuery ends the startup phase");
+        assert_eq!(key, BackendKey::from_body(&key_body(7, b"abcd")));
+        // An error before any key ends the phase without one.
+        let mut key = None;
+        let err = backend_msg(b'E', b"SFATAL\x00\x00");
+        assert!(matches!(scan_startup(&err, &mut key), StartupScan::Done));
+        assert!(key.is_none());
+        // Garbage framing stops sniffing rather than buffering forever.
+        assert!(matches!(
+            scan_startup(&[b'R', 0xff, 0xff, 0xff, 0xff], &mut key),
+            StartupScan::Done
+        ));
+    }
+
+    /// End to end through `splice` on the direct path: the compute's
+    /// greeting reaches the client byte-identical, its BackendKeyData makes
+    /// the session routable, a CancelRequest with the exact key is
+    /// forwarded verbatim to that compute, a wrong secret or pid is not,
+    /// and the route is gone once the session ends.
+    #[tokio::test]
+    async fn cancel_requests_reach_only_the_session_they_name() {
+        let pid = 0x0102_0304;
+        let secret = *b"s3cr";
+        let compute_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let compute_addr = compute_l.local_addr().unwrap();
+        let proxy_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_l.local_addr().unwrap();
+
+        // The fake compute: first connection is the session (greeting, then
+        // hold it open until the client goes); later connections are cancel
+        // requests, whose bytes are reported on a channel.
+        let (cancels_tx, mut cancels) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let g = greeting(pid, &secret);
+        tokio::spawn(async move {
+            let (mut session, _) = compute_l.accept().await.unwrap();
+            session.write_all(&g).await.unwrap();
+            let hold = tokio::spawn(async move {
+                let mut sink = Vec::new();
+                let _ = session.read_to_end(&mut sink).await;
+            });
+            loop {
+                let (mut c, _) = compute_l.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let _ = c.read_to_end(&mut bytes).await;
+                if cancels_tx.send(bytes).is_err() {
+                    break;
+                }
+            }
+            hold.abort();
+        });
+        // The proxy side of the session: splice it like handle_client does
+        // on the direct path (no key known up front).
+        tokio::spawn(async move {
+            let (mut client, _) = proxy_l.accept().await.unwrap();
+            let mut compute = TcpStream::connect(compute_addr).await.unwrap();
+            let _ = splice(
+                &mut client,
+                &mut compute,
+                KeySource::Startup {
+                    relayed: Vec::new(),
+                },
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let mut got = vec![0u8; greeting(pid, &secret).len()];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, greeting(pid, &secret), "greeting relayed unchanged");
+        // The route is registered right after the startup phase is relayed.
+        let key = BackendKey::from_body(&key_body(pid, &secret)).unwrap();
+        for _ in 0..100 {
+            if cancel_routes().lock().unwrap().contains_key(&key) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            cancel_routes().lock().unwrap().get(&key).map(|(a, _)| *a),
+            Some(compute_addr)
+        );
+
+        // Wrong secret, wrong pid: nothing reaches the compute.
+        for (p, s) in [(pid, *b"s3cX"), (pid + 1, secret)] {
+            let wrong = BackendKey::from_body(&key_body(p, &s)).unwrap();
+            relay_cancel(&cancel_packet(p, &s), &wrong).await;
+        }
+        // The exact key: forwarded byte-for-byte.
+        let packet = cancel_packet(pid, &secret);
+        relay_cancel(&packet, &key).await;
+        let forwarded = tokio::time::timeout(Duration::from_secs(5), cancels.recv())
+            .await
+            .expect("the matching cancel reached the compute")
+            .unwrap();
+        assert_eq!(forwarded, packet);
+        assert!(
+            cancels.try_recv().is_err(),
+            "the non-matching cancels were dropped"
+        );
+
+        // The session ends: the route goes with it.
+        drop(client);
+        for _ in 0..100 {
+            if !cancel_routes().lock().unwrap().contains_key(&key) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!cancel_routes().lock().unwrap().contains_key(&key));
+    }
+
+    /// Wait until `key`'s route is (`present`) or is not registered; return
+    /// the address it routes to.
+    async fn wait_route(key: &BackendKey, present: bool) -> Option<SocketAddr> {
+        for _ in 0..200 {
+            let addr = cancel_routes().lock().unwrap().get(key).map(|(a, _)| *a);
+            if addr.is_some() == present {
+                return addr;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel_routes().lock().unwrap().get(key).map(|(a, _)| *a)
+    }
+
+    /// A fake compute whose first connection is a session that sends
+    /// `greeting` after `handshake`, then stays open; every later
+    /// connection's bytes (cancel requests) are reported on the channel.
+    async fn fake_compute<F, Fut>(
+        greeting: Vec<u8>,
+        handshake: F,
+    ) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>)
+    where
+        F: FnOnce(TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = TcpStream> + Send,
+    {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (session, _) = l.accept().await.unwrap();
+            let mut session = handshake(session).await;
+            session.write_all(&greeting).await.unwrap();
+            let hold = tokio::spawn(async move {
+                let mut sink = Vec::new();
+                let _ = session.read_to_end(&mut sink).await;
+            });
+            loop {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let _ = c.read_to_end(&mut bytes).await;
+                if tx.send(bytes).is_err() {
+                    break;
+                }
+            }
+            hold.abort();
+        });
+        (addr, rx)
+    }
+
+    /// The auth-file direct path, as handle_client runs it: icegresd forwards
+    /// the startup, answers the compute's SCRAM exchange itself
+    /// (`authenticate_upstream`), forwards its reply, then splices. The
+    /// compute's BackendKeyData comes after that exchange and must still
+    /// make the session routable, or cancels through icegresd would silently
+    /// stop working once an auth file is configured.
+    #[tokio::test]
+    async fn cancel_routes_a_session_icegresd_authenticated_upstream() {
+        let (pid, secret) = (0x0a0b_0c0d, *b"scr4");
+        let auth =
+            proxy_auth::ProxyAuth::from_pairs(vec![("alice".into(), "s3cret".into())]).unwrap();
+        let (compute_addr, mut cancels) =
+            fake_compute(greeting(pid, &secret), move |mut session| async move {
+                let mut len = [0u8; 4];
+                session.read_exact(&mut len).await.unwrap();
+                let mut rest = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+                session.read_exact(&mut rest).await.unwrap();
+                auth.authenticate_client(&mut session, "alice")
+                    .await
+                    .expect("icegresd's upstream SCRAM exchange verifies");
+                session
+            })
+            .await;
+        let proxy_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut client, _) = proxy_l.accept().await.unwrap();
+            let mut compute = TcpStream::connect(compute_addr).await.unwrap();
+            let mut startup = 196_608u32.to_be_bytes().to_vec();
+            startup.extend_from_slice(b"user\0alice\0\0");
+            let mut raw = ((startup.len() + 4) as u32).to_be_bytes().to_vec();
+            raw.extend_from_slice(&startup);
+            compute.write_all(&raw).await.unwrap();
+            let reply = proxy_auth::authenticate_upstream(&mut compute, "s3cret")
+                .await
+                .unwrap();
+            assert!(reply.is_empty(), "the SCRAM exchange succeeded");
+            client.write_all(&reply).await.unwrap();
+            let _ = splice(
+                &mut client,
+                &mut compute,
+                KeySource::Startup { relayed: reply },
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let mut got = vec![0u8; greeting(pid, &secret).len()];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, greeting(pid, &secret), "post-auth greeting relayed");
+        let key = BackendKey::from_body(&key_body(pid, &secret)).unwrap();
+        assert_eq!(wait_route(&key, true).await, Some(compute_addr));
+
+        let packet = cancel_packet(pid, &secret);
+        relay_cancel(&packet, &key).await;
+        let forwarded = tokio::time::timeout(Duration::from_secs(5), cancels.recv())
+            .await
+            .expect("the cancel reached the compute")
+            .unwrap();
+        assert_eq!(forwarded, packet);
+        drop(client);
+        assert_eq!(wait_route(&key, false).await, None);
+    }
+
+    /// Warm path: the key comes from the cached greeting, which the client
+    /// already has; nothing more is read from the compute before the
+    /// session is routable.
+    #[tokio::test]
+    async fn a_warm_session_is_routable_by_its_cached_key() {
+        let (pid, secret) = (0x0a0b_0c0e, *b"warm");
+        let (compute_addr, mut cancels) =
+            fake_compute(Vec::new(), |session| async move { session }).await;
+        let proxy_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_l.local_addr().unwrap();
+        let key = BackendKey::from_body(&key_body(pid, &secret)).unwrap();
+        let known = key.clone();
+        tokio::spawn(async move {
+            let (mut client, _) = proxy_l.accept().await.unwrap();
+            let mut compute = TcpStream::connect(compute_addr).await.unwrap();
+            let _ = splice(&mut client, &mut compute, KeySource::Known(Some(known))).await;
+        });
+        let client = TcpStream::connect(proxy_addr).await.unwrap();
+        assert_eq!(wait_route(&key, true).await, Some(compute_addr));
+        let packet = cancel_packet(pid, &secret);
+        relay_cancel(&packet, &key).await;
+        let forwarded = tokio::time::timeout(Duration::from_secs(5), cancels.recv())
+            .await
+            .expect("the cancel reached the compute")
+            .unwrap();
+        assert_eq!(forwarded, packet);
+        drop(client);
+        assert_eq!(wait_route(&key, false).await, None);
+    }
+
+    /// The reply icegresd forwarded before the splice is part of the startup
+    /// phase: an ErrorResponse there ends the scan without reading the
+    /// compute again, and an AuthenticationOk there is not sent twice.
+    #[tokio::test]
+    async fn relay_startup_scans_what_was_already_forwarded() {
+        let err = backend_msg(b'E', b"SFATAL\0C28P01\0\0");
+        let (_held, mut idle) = tokio::io::duplex(64);
+        let mut out = Vec::new();
+        let key = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_startup(err, &mut idle, &mut out),
+        )
+        .await
+        .expect("an error reply ends the startup phase without another read")
+        .unwrap();
+        assert!(key.is_none());
+        assert!(out.is_empty());
+
+        let full = greeting(9, b"k3y!");
+        let auth_ok = backend_msg(b'R', &0u32.to_be_bytes());
+        let (relayed, rest) = full.split_at(auth_ok.len());
+        assert_eq!(relayed, auth_ok.as_slice());
+        let mut from = rest;
+        let mut out = Vec::new();
+        let key = relay_startup(relayed.to_vec(), &mut from, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(key, BackendKey::from_body(&key_body(9, b"k3y!")));
+        assert_eq!(out, rest, "only the bytes not yet forwarded are sent");
     }
 
     // -------- route_database: endpoint identity, never SQL parsing --------
