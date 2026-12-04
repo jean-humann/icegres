@@ -55,13 +55,13 @@ datafusion-postgres = "=0.15.0"
 # `ipc_compression` turns on arrow-ipc's lz4/zstd codecs (reusing the `zstd`
 # and `lz4_flex` crates already in the graph via opendal/object_store) so Flight
 # result IPC buffers can be ZSTD-compressed on the wire — no new dependencies.
-arrow = { version = "=57.3.1", features = ["ipc_compression"] }
+arrow = { version = "=57.3.3", features = ["ipc_compression"] }
 
 # Arrow Flight SQL endpoint (`icegres flight-serve`, SPEC A11): the ADBC
-# first-class surface. arrow-flight 57.3.1 matches arrow 57.3.1 and pulls
+# first-class surface. arrow-flight 57.3.3 matches arrow 57.3.3 and pulls
 # tonic 0.14 / prost 0.14 (gRPC transport; both listed so flight.rs can name
 # their types). base64 decodes the Basic auth handshake header.
-arrow-flight = { version = "=57.3.1", features = ["flight-sql"] }
+arrow-flight = { version = "=57.3.3", features = ["flight-sql"] }
 tonic = "0.14"
 prost = "0.14"
 base64 = "0.22"

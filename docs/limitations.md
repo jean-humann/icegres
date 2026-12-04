@@ -888,7 +888,7 @@ bump, tracked with the rest of the pinned-matrix re-check.
 ## Build / dependency matrix
 
 - **The dependency matrix is pinned and must move as a unit.** iceberg* 0.9.1,
-  datafusion 52.5.0, arrow 57.3.1, datafusion-postgres 0.15.0 (pgwire 0.38.3),
+  datafusion 52.5.0, arrow 57.3.3, datafusion-postgres 0.15.0 (pgwire 0.38.3),
   sqlparser 0.62.0, tonic 0.14, prost 0.14, and the toolchain (1.96.1, in
   `rust-toolchain.toml`) are chosen to interlock. Bump them together, behind a
   full gate run — never independently. The P2 recon (2026-07) verified there

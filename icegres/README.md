@@ -70,7 +70,7 @@ cargo build            # dev profile; add --release for optimized builds
 ```
 
 The crate pins a verified compatibility matrix (iceberg 0.9.1, datafusion
-52.5.0, datafusion-postgres 0.15.0, arrow 57.3.1) and toolchain
+52.5.0, datafusion-postgres 0.15.0, arrow 57.3.3) and toolchain
 (`rust-toolchain.toml`, 1.96.1). Do not bump versions independently — see
 comments in `Cargo.toml`. `build.rs` stamps the commit SHA into `icegres
 --version`.

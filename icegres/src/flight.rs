@@ -1746,7 +1746,7 @@ fn count_schema() -> Schema {
 }
 
 /// Flight SQL `CommandGetTableTypes` response schema (the metadata builder
-/// for it is not exported by arrow-flight 57.3.1, so it is spelled out).
+/// for it is not exported by arrow-flight 57.3.3, so it is spelled out).
 fn table_types_schema() -> Schema {
     Schema::new(vec![arrow::datatypes::Field::new(
         "table_type",
