@@ -12,12 +12,17 @@
 //! Until each connection gets its own session state, [`SessionSetGuard`]
 //! admits only the `SET` forms that cannot reach the shared context:
 //!
-//! * settings the upstream hook stores per connection (`application_name`,
+//! * the client settings kept per connection (`application_name`,
 //!   `DateStyle`, `IntervalStyle`, `bytea_output`, `extra_float_digits`,
-//!   `statement_timeout`, `search_path`);
-//! * `TimeZone`, which this hook itself stores per connection (both
-//!   `SET TIME ZONE …` and `SET timezone = …`) so it never reaches
-//!   DataFusion;
+//!   `search_path`, `TimeZone`). This hook stores them itself, in the
+//!   client-metadata keys the upstream hook and the result encoders read,
+//!   for every value form Postgres accepts (`SET DATESTYLE TO ISO`,
+//!   `SET search_path = demo, public`, `SET SESSION …`, `… TO DEFAULT`):
+//!   the upstream hook keeps only a string literal and silently ignores
+//!   every other form, and would hand `SET timezone` to DataFusion.
+//!   `SET LOCAL` of one of them is refused, as icegres has no
+//!   transaction-scoped settings. `statement_timeout` is left to the
+//!   upstream hook;
 //! * the settings drivers send at connect or on pool checkout that have no
 //!   engine meaning here, accepted as no-ops. Where a value would ask for a
 //!   behaviour icegres does not have (`client_encoding` other than UTF8,
@@ -28,13 +33,19 @@
 //! SQLSTATE `0A000`. Engine options are tuned at start with
 //! `ICEGRES_DF_OPTS`. The Flight SQL listener has no per-connection state at
 //! all, so [`refuses_flight_statement`] refuses every `SET`/`RESET` there.
+//!
+//! `RESET` never reaches this guard on pgwire: the SQL parser DataFusion 52
+//! ships (sqlparser 0.59) has no `RESET` statement, so pgwire rejects it as a
+//! syntax error before any hook or the engine sees it. A test pins this, so
+//! a parser upgrade that learns `RESET` must extend the guard to it.
 
 use async_trait::async_trait;
 use datafusion::common::ParamValues;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
-    Expr, ObjectName, ObjectNamePart, Set, Statement, TransactionAccessMode, TransactionMode,
+    ContextModifier, Expr, ObjectName, ObjectNamePart, Set, Statement, TransactionAccessMode,
+    TransactionMode, UnaryOperator, Value,
 };
 use datafusion_postgres::pgwire::api::results::{Response, Tag};
 use datafusion_postgres::pgwire::api::ClientInfo;
@@ -46,16 +57,23 @@ use datafusion_postgres::QueryHook;
 /// `client::METADATA_TIMEZONE`, which is crate-private).
 const METADATA_TIMEZONE: &str = "timezone";
 
-/// Settings the upstream `SetShowHook` keeps in the client's own metadata.
-const PER_CONNECTION: &[&str] = &[
+/// Client settings this guard stores in the client's own metadata, under
+/// these very keys (the ones the upstream `SetShowHook` answers `SHOW` from
+/// and pgwire's result encoders read). `TimeZone` is stored too, under
+/// [`METADATA_TIMEZONE`]; `statement_timeout` is applied by the upstream
+/// hook.
+const STORED: &[&str] = &[
     "application_name",
     "bytea_output",
     "datestyle",
     "extra_float_digits",
     "intervalstyle",
     "search_path",
-    "statement_timeout",
 ];
+
+/// Stored settings that take a list (`SET DateStyle = ISO, MDY`); the
+/// others take exactly one value.
+const LIST_VALUED: &[&str] = &["datestyle", "search_path"];
 
 /// Settings drivers and BI tools send that have no engine meaning here; any
 /// value is accepted and has no effect.
@@ -95,10 +113,13 @@ impl Refusal {
 /// What the guard does with one `SET` statement.
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
-    /// Harmless: let the upstream `SetShowHook` answer it.
+    /// Harmless: let the upstream `SetShowHook` answer it (a documented
+    /// no-op setting, the one value icegres supports, or
+    /// `statement_timeout`).
     Pass,
-    /// Store this time zone for this connection only (`None` = default).
-    TimeZone(Option<String>),
+    /// Store a client setting for this connection only: the metadata key
+    /// and its value, `None` to drop back to the server default.
+    Store(&'static str, Option<String>),
     Refuse(Refusal),
 }
 
@@ -138,15 +159,92 @@ fn refuse_value(name: &str, value: &str, supported: &str) -> Verdict {
     )))
 }
 
+fn refuse_local(name: &str) -> Verdict {
+    Verdict::Refuse(Refusal::unsupported(format!(
+        "SET LOCAL {name} is not supported: icegres has no transaction-scoped settings; \
+         use SET {name}, which lasts for the connection"
+    )))
+}
+
+fn invalid_value(name: &str, value: &str) -> Verdict {
+    Verdict::Refuse(Refusal {
+        code: "22023",
+        message: format!("invalid value for parameter \"{name}\": \"{value}\""),
+    })
+}
+
 fn is_default(value: &str) -> bool {
     matches!(value, "default" | "local")
 }
 
-/// Classify one `name = values` assignment.
-fn assignment(name: &str, values: &[Expr]) -> Verdict {
+/// One `SET` value as Postgres reads it for a client setting: a string
+/// literal's contents, a number (`-1` included) or a bare word (`ISO`,
+/// `demo`, `"$user"`). `None` for any other expression.
+fn setting_text(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Value(v) => match &v.value {
+            Value::Number(..) => Some(v.value.to_string()),
+            other => other.clone().into_string(),
+        },
+        Expr::Identifier(ident) => Some(ident.value.clone()),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Value(v) if matches!(v.value, Value::Number(..)) => Some(format!("-{}", v.value)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `SET <stored setting> …` in any value form: the text the metadata keeps,
+/// with a list joined the way Postgres shows it (`ISO, MDY`). An unquoted
+/// `DEFAULT` drops the setting, so `SHOW` and the encoders fall back to the
+/// server default (not to a value the client sent at connection start).
+fn store(key: &'static str, values: &[Expr]) -> Verdict {
+    if let [Expr::Identifier(ident)] = values {
+        if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default") {
+            return Verdict::Store(key, None);
+        }
+    }
+    if values.is_empty() {
+        return invalid_value(key, "");
+    }
+    if values.len() > 1 && !LIST_VALUED.contains(&key) {
+        return Verdict::Refuse(Refusal {
+            code: "42601",
+            message: format!("SET {key} takes only one argument"),
+        });
+    }
+    let mut parts = Vec::with_capacity(values.len());
+    for value in values {
+        match setting_text(value) {
+            Some(text) => parts.push(text),
+            None => return invalid_value(key, &value.to_string()),
+        }
+    }
+    let text = parts.join(", ");
+    // pgwire's encoders parse it as an i8 and silently keep the default
+    // otherwise; Postgres accepts -15..=3.
+    if key == "extra_float_digits"
+        && !text
+            .parse::<i8>()
+            .is_ok_and(|digits| (-15..=3).contains(&digits))
+    {
+        return invalid_value(key, &text);
+    }
+    Verdict::Store(key, Some(text))
+}
+
+/// Classify one `name = values` assignment; `local` for `SET LOCAL`.
+fn assignment(name: &str, values: &[Expr], local: bool) -> Verdict {
     let value = values.first().map(plain_value).unwrap_or_default();
     match name {
         "timezone" | "time.zone" => {
+            if local {
+                return refuse_local("TimeZone");
+            }
             if values.len() != 1 {
                 return refuse_value(name, &value, "a single time zone value");
             }
@@ -177,14 +275,20 @@ fn assignment(name: &str, values: &[Expr]) -> Verdict {
                 )
             }
         }
-        n if PER_CONNECTION.contains(&n) || NO_OP_ANY_VALUE.contains(&n) => Verdict::Pass,
-        n => refuse_name(n),
+        // Applied by the upstream hook, in every form it handles.
+        "statement_timeout" => Verdict::Pass,
+        n => match STORED.iter().find(|key| **key == n) {
+            Some(_) if local => refuse_local(n),
+            Some(key) => store(key, values),
+            None if NO_OP_ANY_VALUE.contains(&n) => Verdict::Pass,
+            None => refuse_name(n),
+        },
     }
 }
 
 fn timezone(value: &str, values: &[Expr]) -> Verdict {
     if is_default(value) {
-        return Verdict::TimeZone(None);
+        return Verdict::Store(METADATA_TIMEZONE, None);
     }
     // Keep the client's spelling (`Europe/Paris`), only unquoted.
     let raw = values[0].to_string();
@@ -198,7 +302,16 @@ fn timezone(value: &str, values: &[Expr]) -> Verdict {
             message: format!("invalid value for parameter \"TimeZone\": \"{raw}\""),
         });
     }
-    Verdict::TimeZone(Some(raw))
+    Verdict::Store(METADATA_TIMEZONE, Some(raw))
+}
+
+/// A client setting inside a multi-assignment `SET` would have to be applied
+/// together with the rest: keep it to its own statement.
+fn refuse_in_list(name: &str) -> Verdict {
+    Verdict::Refuse(Refusal::unsupported(format!(
+        "SET {name} inside a list of assignments is not supported: set it with its own \
+         SET statement"
+    )))
 }
 
 fn classify(set: &Set) -> Verdict {
@@ -214,26 +327,19 @@ fn classify(set: &Set) -> Verdict {
             };
             // `SET GLOBAL …` (MySQL) and Hive variables are not Postgres
             // session settings; `SET SESSION`/`SET LOCAL` are.
-            if *hivevar
-                || matches!(
-                    scope,
-                    Some(datafusion::sql::sqlparser::ast::ContextModifier::Global)
-                )
-            {
+            if *hivevar || matches!(scope, Some(ContextModifier::Global)) {
                 return refuse_name(&variable.to_string());
             }
-            assignment(&name, values)
+            assignment(&name, values, matches!(scope, Some(ContextModifier::Local)))
         }
         Set::MultipleAssignments { assignments } => {
             for a in assignments {
                 let Some(name) = name_parts(&a.name) else {
                     return refuse_name(&a.name.to_string());
                 };
-                match assignment(&name, std::slice::from_ref(&a.value)) {
+                match assignment(&name, std::slice::from_ref(&a.value), false) {
                     Verdict::Pass => {}
-                    // A time zone inside a list would need applying
-                    // together with the rest: keep it to its own SET.
-                    Verdict::TimeZone(_) => return refuse_name(&name),
+                    Verdict::Store(..) => return refuse_in_list(&name),
                     refused => return refused,
                 }
             }
@@ -245,20 +351,21 @@ fn classify(set: &Set) -> Verdict {
                     return refuse_name(&variable.to_string());
                 };
                 let value = values.get(i).cloned().into_iter().collect::<Vec<_>>();
-                match assignment(&name, &value) {
+                match assignment(&name, &value, false) {
                     Verdict::Pass => {}
-                    Verdict::TimeZone(_) => return refuse_name(&name),
+                    Verdict::Store(..) => return refuse_in_list(&name),
                     refused => return refused,
                 }
             }
             Verdict::Pass
         }
+        Set::SetTimeZone { local: true, .. } => refuse_local("TIME ZONE"),
         Set::SetTimeZone { value, .. } => {
             let v = plain_value(value);
             timezone(&v, std::slice::from_ref(value))
         }
         Set::SetNames { charset_name, .. } => {
-            assignment("names", &[Expr::Identifier(charset_name.clone())])
+            assignment("names", &[Expr::Identifier(charset_name.clone())], false)
         }
         Set::SetNamesDefault {} => Verdict::Pass,
         // `SET [SESSION CHARACTERISTICS AS] TRANSACTION …`: isolation
@@ -293,7 +400,7 @@ pub fn refusal(stmt: &Statement) -> Option<Refusal> {
     };
     match classify(set) {
         Verdict::Refuse(r) => Some(r),
-        Verdict::Pass | Verdict::TimeZone(_) => None,
+        Verdict::Pass | Verdict::Store(..) => None,
     }
 }
 
@@ -340,14 +447,14 @@ impl SessionSetGuard {
         match classify(set) {
             Verdict::Pass => None,
             Verdict::Refuse(r) => Some(Err(pg_error(r))),
-            Verdict::TimeZone(tz) => {
+            Verdict::Store(key, value) => {
                 let metadata = client.metadata_mut();
-                match tz {
-                    Some(tz) => {
-                        metadata.insert(METADATA_TIMEZONE.to_string(), tz);
+                match value {
+                    Some(value) => {
+                        metadata.insert(key.to_string(), value);
                     }
                     None => {
-                        metadata.remove(METADATA_TIMEZONE);
+                        metadata.remove(key);
                     }
                 }
                 Some(Ok(Response::Execution(Tag::new("SET"))))
@@ -454,7 +561,7 @@ mod tests {
                 Some("America/New_York"),
             ),
             ("SET TimeZone TO '+02:00'", Some("+02:00")),
-            ("SET LOCAL TIME ZONE 'UTC'", Some("UTC")),
+            ("SET SESSION timezone = 'UTC'", Some("UTC")),
             ("SET timezone TO DEFAULT", None),
         ] {
             let Statement::Set(set) = parse1(sql) else {
@@ -462,7 +569,7 @@ mod tests {
             };
             assert_eq!(
                 classify(&set),
-                Verdict::TimeZone(want.map(str::to_string)),
+                Verdict::Store(METADATA_TIMEZONE, want.map(str::to_string)),
                 "{sql}"
             );
         }
@@ -486,12 +593,128 @@ mod tests {
             "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
             "SET ROLE admin",
             "SET GLOBAL application_name = 'x'",
+            // No transaction-scoped settings: SET LOCAL of a client
+            // setting would otherwise outlive its transaction.
+            "SET LOCAL TIME ZONE 'UTC'",
+            "SET LOCAL timezone = 'UTC'",
+            "SET LOCAL application_name = 'x'",
+            "SET LOCAL DateStyle = ISO",
+            "SET LOCAL search_path = demo",
+            "SET LOCAL extra_float_digits = 3",
         ] {
             let r = refusal(&parse1(sql)).unwrap_or_else(|| panic!("{sql} admitted"));
             assert_eq!(r.code, "0A000", "{sql}");
         }
         let r = refusal(&parse1("SET datafusion.execution.batch_size = 1")).unwrap();
         assert!(r.message.contains("ICEGRES_DF_OPTS"), "{}", r.message);
+    }
+
+    fn stored(sql: &str) -> Verdict {
+        let Statement::Set(set) = parse1(sql) else {
+            panic!("{sql}")
+        };
+        classify(&set)
+    }
+
+    /// Every value form Postgres accepts for a client setting is stored, not
+    /// only a string literal (which is all the upstream hook keeps; it
+    /// answered SET to the rest and dropped them).
+    #[test]
+    fn client_settings_are_stored_in_every_value_form() {
+        for (sql, key, want) in [
+            ("SET DATESTYLE TO ISO", "datestyle", Some("ISO")),
+            ("SET DateStyle = ISO, MDY", "datestyle", Some("ISO, MDY")),
+            ("SET DateStyle = 'ISO, MDY'", "datestyle", Some("ISO, MDY")),
+            ("SET DateStyle TO DEFAULT", "datestyle", None),
+            ("SET search_path = demo", "search_path", Some("demo")),
+            (
+                "SET search_path TO \"$user\", public",
+                "search_path",
+                Some("$user, public"),
+            ),
+            (
+                "SET SESSION search_path = demo",
+                "search_path",
+                Some("demo"),
+            ),
+            ("SET application_name = 'x'", "application_name", Some("x")),
+            (
+                "SET SESSION application_name = 'x'",
+                "application_name",
+                Some("x"),
+            ),
+            ("SET application_name TO DEFAULT", "application_name", None),
+            // A quoted 'default' is a value, not the keyword.
+            (
+                "SET application_name = 'default'",
+                "application_name",
+                Some("default"),
+            ),
+            (
+                "SET extra_float_digits = 3",
+                "extra_float_digits",
+                Some("3"),
+            ),
+            (
+                "SET extra_float_digits = -2",
+                "extra_float_digits",
+                Some("-2"),
+            ),
+            (
+                "SET extra_float_digits TO '0'",
+                "extra_float_digits",
+                Some("0"),
+            ),
+            (
+                "SET intervalstyle TO iso_8601",
+                "intervalstyle",
+                Some("iso_8601"),
+            ),
+            ("SET bytea_output = escape", "bytea_output", Some("escape")),
+        ] {
+            assert_eq!(
+                stored(sql),
+                Verdict::Store(key, want.map(str::to_string)),
+                "{sql}"
+            );
+        }
+        // statement_timeout stays with the upstream hook.
+        for sql in [
+            "SET statement_timeout = 5000",
+            "SET statement_timeout TO '5s'",
+        ] {
+            assert_eq!(stored(sql), Verdict::Pass, "{sql}");
+        }
+        for (sql, code) in [
+            ("SET extra_float_digits = 7", "22023"),
+            ("SET extra_float_digits = 'abc'", "22023"),
+            ("SET search_path = now()", "22023"),
+            ("SET application_name = a, b", "42601"),
+            ("SET bytea_output = hex, escape", "42601"),
+        ] {
+            let r = refusal(&parse1(sql)).unwrap_or_else(|| panic!("{sql} admitted"));
+            assert_eq!(r.code, code, "{sql}: {}", r.message);
+        }
+    }
+
+    /// sqlparser 0.59 has no RESET statement, so pgwire rejects `RESET …` as
+    /// a syntax error before any hook or DataFusion sees it, and it cannot
+    /// reset the shared session. When a parser upgrade learns RESET, this
+    /// fails: refuse `Statement::Reset` in `SessionSetGuard` for every name
+    /// outside the allowlist (and RESET ALL) before updating it.
+    #[test]
+    fn reset_never_parses_on_pgwire() {
+        for sql in [
+            "RESET datafusion.execution.batch_size",
+            "RESET ALL",
+            "RESET application_name",
+            "RESET timezone",
+        ] {
+            assert!(
+                Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err(),
+                "{sql} now parses: extend SessionSetGuard to RESET"
+            );
+        }
     }
 
     #[test]
@@ -550,15 +773,9 @@ mod tests {
         ctx.state().config_options().execution.batch_size
     }
 
-    /// Two real wire connections on one shared `SessionContext`, wired like
-    /// the server (guard ahead of upstream `SetShowHook`): a refused SET on
-    /// one never reaches the other, and client SETs stay per connection.
-    #[tokio::test]
-    async fn refused_set_on_one_connection_leaves_the_other_untouched() {
-        let ctx = Arc::new(SessionContext::new_with_config(
-            SessionConfig::new().with_information_schema(true),
-        ));
-        let before = batch_size(&ctx);
+    /// Serve `ctx` over pgwire on a local port, wired like the server
+    /// (guard ahead of the upstream `SetShowHook`).
+    async fn serve(ctx: Arc<SessionContext>) -> u16 {
         let service = Arc::new(DfSessionService::new_with_hooks(
             ctx.clone(),
             vec![Arc::new(SessionSetGuard), Arc::new(SetShowHook)],
@@ -577,6 +794,19 @@ mod tests {
                 });
             }
         });
+        port
+    }
+
+    /// Two real wire connections on one shared `SessionContext`, wired like
+    /// the server (guard ahead of upstream `SetShowHook`): a refused SET on
+    /// one never reaches the other, and client SETs stay per connection.
+    #[tokio::test]
+    async fn refused_set_on_one_connection_leaves_the_other_untouched() {
+        let ctx = Arc::new(SessionContext::new_with_config(
+            SessionConfig::new().with_information_schema(true),
+        ));
+        let before = batch_size(&ctx);
+        let port = serve(ctx.clone()).await;
 
         let a = connect(port).await;
         let b = connect(port).await;
@@ -637,6 +867,64 @@ mod tests {
         assert_eq!(show(&b, "SHOW statement_timeout").await, "0");
         assert_ne!(show(&b, "SHOW application_name").await, "conn-a-ext");
         // The refused SET did not poison the connection.
+        assert_eq!(show(&a, "SELECT 1").await, "1");
+    }
+
+    /// The forms the upstream hook used to answer SET to and drop: bare
+    /// words, lists, `SET SESSION`, `DEFAULT`, numbers. Each now takes
+    /// effect on its own connection only; `SET LOCAL` is refused; `RESET`
+    /// fails without touching the shared session.
+    #[tokio::test]
+    async fn every_client_set_form_applies_on_its_connection_only() {
+        let ctx = Arc::new(SessionContext::new_with_config(
+            SessionConfig::new().with_batch_size(1234),
+        ));
+        let port = serve(ctx.clone()).await;
+        let a = connect(port).await;
+        let b = connect(port).await;
+
+        let sum = "SELECT CAST(0.1 AS DOUBLE) + CAST(0.2 AS DOUBLE)";
+        assert_eq!(show(&a, sum).await, "0.30000000000000004");
+        a.simple_query("SET extra_float_digits = 0").await.unwrap();
+        assert_eq!(show(&a, sum).await, "0.3");
+        assert_eq!(show(&b, sum).await, "0.30000000000000004");
+
+        a.simple_query("SET search_path = demo, public")
+            .await
+            .unwrap();
+        assert_eq!(show(&a, "SHOW search_path").await, "demo, public");
+        a.simple_query("SET SESSION application_name = 'sess'")
+            .await
+            .unwrap();
+        assert_eq!(show(&a, "SHOW application_name").await, "sess");
+        a.simple_query("SET DATESTYLE TO ISO").await.unwrap();
+        assert_eq!(show(&a, "SHOW datestyle").await, "ISO");
+        // Extended protocol, bare word.
+        a.execute("SET search_path TO other", &[]).await.unwrap();
+        assert_eq!(show(&a, "SHOW search_path").await, "other");
+        assert_ne!(show(&b, "SHOW search_path").await, "other");
+        assert_ne!(show(&b, "SHOW application_name").await, "sess");
+        a.simple_query("SET application_name TO DEFAULT")
+            .await
+            .unwrap();
+        assert_ne!(show(&a, "SHOW application_name").await, "sess");
+
+        let err = a
+            .simple_query("SET LOCAL application_name = 'tx'")
+            .await
+            .expect_err("SET LOCAL must be refused");
+        assert_eq!(err.code().map(|c| c.code()), Some("0A000"), "{err:?}");
+        let err = a
+            .execute("SET LOCAL TIME ZONE 'UTC'", &[])
+            .await
+            .expect_err("extended SET LOCAL must be refused");
+        assert_eq!(err.code().map(|c| c.code()), Some("0A000"), "{err:?}");
+
+        for sql in ["RESET datafusion.execution.batch_size", "RESET ALL"] {
+            a.simple_query(sql).await.expect_err("RESET must not run");
+            a.execute(sql, &[]).await.expect_err("RESET must not run");
+        }
+        assert_eq!(batch_size(&ctx), 1234);
         assert_eq!(show(&a, "SELECT 1").await, "1");
     }
 }
