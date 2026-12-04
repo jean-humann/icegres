@@ -361,6 +361,41 @@ assert_eq "inserted row readable from a new connection" \
   "$(q "select trip_id, city, distance_km, fare, ts from demo.trips where trip_id = $new_id")"
 
 # ---------------------------------------------------------------------------
+# (e2) Session SET allowlist: every connection shares ONE engine session, so a
+#      SET that would reach it (datafusion.*, TimeZone mapped onto
+#      datafusion.execution.time_zone) is refused with 0A000 and never seen
+#      by another connection; the client SETs drivers send keep working.
+# ---------------------------------------------------------------------------
+log "(e2) session SET allowlist"
+df_setting() {
+  q "select value from information_schema.df_settings where name = '$1'"
+}
+bs_before=$(df_setting datafusion.execution.batch_size)
+tz_before=$(df_setting datafusion.execution.time_zone)
+if "${PSQL[@]}" -v VERBOSITY=verbose -c 'SET datafusion.execution.batch_size = 7' \
+    >"$E2E_DIR/set-refused.out" 2>&1; then
+  fail "SET datafusion.execution.batch_size was accepted on the shared session"
+fi
+grep -q '0A000' "$E2E_DIR/set-refused.out" \
+  || { cat "$E2E_DIR/set-refused.out" >&2; fail "refused SET did not report 0A000"; }
+pass "SET datafusion.* refused with 0A000"
+"${PSQL[@]}" -q -c "SET timezone = 'Europe/Paris'" || fail "SET timezone refused"
+assert_eq "refused SET invisible to another connection" "$bs_before" \
+  "$(df_setting datafusion.execution.batch_size)"
+assert_eq "SET timezone stays on its connection" "$tz_before" \
+  "$(df_setting datafusion.execution.time_zone)"
+assert_eq "driver client SETs accepted and kept per connection" "e2e-app|UTC|1234ms" \
+  "$("${PSQL[@]}" -tAq \
+      -c "SET application_name = 'e2e-app'" -c 'SET extra_float_digits = 3' \
+      -c "SET DateStyle = 'ISO'" -c "SET client_encoding = 'UTF8'" \
+      -c "SET TIME ZONE 'UTC'" -c 'SET statement_timeout = 1234' \
+      -c 'SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED' \
+      -c 'SHOW application_name' -c 'SHOW TIME ZONE' -c 'SHOW statement_timeout' \
+    | paste -sd'|')"
+assert_eq "client SETs do not leak into the next connection" "0" \
+  "$(q 'SHOW statement_timeout')"
+
+# ---------------------------------------------------------------------------
 # (f) Data really lives in the lakehouse (catalog registration + S3 Parquet)
 # ---------------------------------------------------------------------------
 log "(f) lakehouse storage and catalog registration"
