@@ -216,11 +216,14 @@ sources) and is a gate.
   duplicated crates — all from the datafusion/arrow/opendal/tonic transitive
   stack (`hashbrown`, `rand`, `getrandom`, …). They are documented as expected,
   not pretended absent.
-- **Advisories**: `yanked = "deny"`; the five advisories currently on the
+- **Advisories**: `yanked = "deny"`; the eight advisories currently on the
   graph are **known-accepted, pending a pinned-matrix bump**, each `ignore`d
   with a one-line reason (two `quick-xml` DoS via `opendal` S3 XML, one
-  `crossbeam` Debug-fmt deref, and two unmaintained proc-macro/wrapper crates).
-  None is fixable without moving the pinned matrix, which is out of scope here.
+  `crossbeam` Debug-fmt deref, two unmaintained proc-macro/wrapper crates, and
+  the unmaintained `chrono`, `chrono-tz` and `humantime` that arrow,
+  datafusion and object_store still require). None is fixable without moving
+  the pinned matrix, which is out of scope here. Advisories that a semver or
+  patch-level update fixes are fixed in `Cargo.lock`, not ignored.
   See `docs/limitations.md` for the operator-facing caveat (the `quick-xml`
   pair is the most real: attacker-influenced S3 XML).
 

@@ -11,7 +11,7 @@
 version = 2
 # A yanked crate on the graph fails the gate.
 yanked = "deny"
-# The five advisories below are KNOWN-ACCEPTED, pending a pinned-matrix bump.
+# The advisories below are KNOWN-ACCEPTED, pending a pinned-matrix bump.
 # None can be cleared from the graph without moving the pinned dependency
 # matrix (see README.md "Architecture notes"), and the matrix is out of scope
 # to bump here. Most arrive purely transitively; rustls-pemfile is also a
@@ -26,6 +26,12 @@ ignore = [
   "RUSTSEC-2026-0194", # quick-xml 0.38.4 quadratic attr-check DoS — via opendal 0.55.0 S3 XML (semi-trusted object store); see docs/limitations.md
   "RUSTSEC-2026-0195", # quick-xml 0.38.4 unbounded namespace-decl alloc DoS — same opendal S3 XML path
   "RUSTSEC-2026-0204", # crossbeam invalid-ptr deref in the Debug/fmt::Pointer impl — transitive via moka/dashmap (crossbeam-channel); not on a normal reachable path
+  # Unmaintained, no replacement in the pinned matrix (not vulnerabilities).
+  # icegres names none of these crates; arrow/datafusion/iceberg/object_store
+  # use chrono for their temporal types and every release still depends on it.
+  "RUSTSEC-2026-0543", # chrono unmaintained — via arrow 57 / datafusion 52 / iceberg 0.9.1; upstream: apache/arrow-rs#9183
+  "RUSTSEC-2026-0555", # chrono-tz unmaintained — via arrow-array/arrow-cast timezone support; same upstream migration (apache/arrow-rs#9183)
+  "RUSTSEC-2026-0542", # humantime unmaintained (wraps chrono) — via object_store 0.12, which every 0.12/0.13 release requires; upstream: apache/arrow-rs-object-store#909
 ]
 
 [licenses]

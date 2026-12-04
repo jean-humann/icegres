@@ -875,15 +875,17 @@ recover the guard via `freshness::recover`. The full two-tier policy — and why
 
 ## Accepted dependency advisories
 
-`cargo deny check` is a gate, but five RUSTSEC advisories on the graph are
+`cargo deny check` is a gate, but eight RUSTSEC advisories on the graph are
 **known-accepted, pending a pinned-matrix bump** (`icegres/deny.toml`
-`[advisories].ignore`): two unmaintained build-time/wrapper crates
-(`rustls-pemfile`, `paste`), one `crossbeam` Debug-`fmt::Pointer` deref not on
-a reachable path, and — the two worth watching — a `quick-xml` 0.38.4 DoS pair
-(quadratic attribute check + unbounded namespace-declaration allocation),
-reachable via `opendal`'s S3 XML parsing. That surface is only exercised on
-responses from the configured object store (semi-trusted); the fix is a matrix
-bump, tracked with the rest of the pinned-matrix re-check.
+`[advisories].ignore`): five unmaintained crates (`rustls-pemfile`, `paste`,
+and `chrono`, `chrono-tz` and `humantime`, which arrow, datafusion, iceberg and
+object_store depend on in every release), one `crossbeam`
+Debug-`fmt::Pointer` deref not on a reachable path, and — the two worth
+watching — a `quick-xml` 0.38.4 DoS pair (quadratic attribute check +
+unbounded namespace-declaration allocation), reachable via `opendal`'s S3 XML
+parsing. That surface is only exercised on responses from the configured
+object store (semi-trusted); the fix is a matrix bump, tracked with the rest
+of the pinned-matrix re-check.
 
 ## Build / dependency matrix
 
