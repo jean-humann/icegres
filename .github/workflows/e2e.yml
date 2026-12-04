@@ -30,7 +30,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: e2e-${{ github.event.pull_request.number || github.ref }}
+  # Per commit outside PRs, as in ci.yml: a ref group drops queued runs.
+  group: e2e-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:

@@ -21,9 +21,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  # A new push to a PR supersedes the previous run; main runs always finish so
-  # every merged commit gets a verdict and a warm cache.
+  # A new push to a PR supersedes the previous run. Push runs are grouped by
+  # commit, not by branch: a group keeps one pending run and drops older ones
+  # whatever cancel-in-progress says, so a ref group would skip commits landed
+  # in quick succession. Per-commit groups give every main commit a verdict.
+  group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
