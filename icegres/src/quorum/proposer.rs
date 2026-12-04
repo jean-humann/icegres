@@ -1376,7 +1376,9 @@ async fn run_peer(shared: Arc<Shared>, idx: usize, mut initial: Option<(Conn, u6
                         tracing::warn!(
                             acceptor = %shared.peers[idx].addr,
                             "acceptor missed the election and lags below the retained \
-                             base; dropping it from catch-up until the next election"
+                             base, or shares no term with the elected history; dropping \
+                             it from catch-up until the next election (if it keeps being \
+                             refused, re-seed it)"
                         );
                         shared.peers[idx].failed.store(true, Ordering::SeqCst);
                         continue;

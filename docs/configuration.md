@@ -347,11 +347,18 @@ trio keeps working.
   (`icegres` with `--tail-quorum`, `icegresd` with `--lease-quorum`). Old
   computes send full histories, which upgraded acceptors accept. In the other
   order, a new compute bounds as soon as two upgraded acceptors elect it, and
-  the third, still old, acceptor cannot join that election: the tail runs on
-  two acceptors, with no failure margin, until the third is upgraded.
-- **Rolling the computes back is unsupported once the acceptors store bounded
-  histories.** An old proposer matches histories by position and refuses them.
-  Roll back the acceptors as well only after re-seeding them.
+  the third, still old, acceptor may be unable to join that election: the tail
+  can run on two acceptors, with no failure margin, until the third is upgraded.
+- **Rolling back below this version is unsupported once any election has
+  bounded a history**, for the computes and the acceptors alike. An old
+  proposer matches histories by position. Re-seeding does not make a rollback
+  safe: a re-seeded acceptor adopts the elected history, which is already
+  bounded, so old proposers and old acceptors would still match bounded
+  histories by position and can accept a wrong start. There is no in-place
+  rollback path.
+- **An acceptor downgraded alone** (an old `icekeeperd` on a data dir that
+  stores a bounded history) keeps refusing the full history new proposers send
+  it, and the refusals look transient. Re-seed it.
 - An acceptor refuses a vote or `Elected` message whose term history is
   invalid (terms or start LSNs out of order) and logs that history at error
   level.
