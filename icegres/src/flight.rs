@@ -449,7 +449,7 @@ struct FlightSqlServiceImpl {
     /// and DoGet consumes the stashed plan instead of re-planning; a miss
     /// (TTL expiry, table-version mismatch, eviction, retry, restart)
     /// degrades to a re-plan, never to an error.
-    stash: Mutex<HashMap<String, StashedPlan>>,
+    stash: Mutex<HashMap<String, (StashOwner, StashedPlan)>>,
 }
 
 /// A physical plan stashed for its paired one-shot DoGet. Only plans that
@@ -467,6 +467,17 @@ struct StashedPlan {
     /// built against (plancache::analyze); re-validated when the plan is
     /// consumed.
     tables: Vec<(String, MetadataVersion)>,
+}
+
+/// What a plan-ticket handle is bound to: the SQL it was planned from and
+/// the principal that was authorized for it (`None` when auth is
+/// disabled). DoGet authorizes the ticket's SQL for the calling principal,
+/// so the stashed plan it runs must be THAT SQL's plan, stashed for THAT
+/// principal — see [`FlightSqlServiceImpl::take_stashed`].
+#[derive(PartialEq, Eq)]
+struct StashOwner {
+    sql: String,
+    principal: Option<String>,
 }
 
 /// A Flight SQL statement after [`FlightSqlServiceImpl::check_sql`]: the
@@ -858,31 +869,45 @@ impl FlightSqlServiceImpl {
         ))
     }
 
-    /// Stash a pin-eligible one-shot plan for its paired DoGet; returns the
-    /// ticket handle. Expired/overflow entries are pruned here so abandoned
-    /// GetFlightInfos cannot grow the map without bound.
-    fn stash_plan(&self, entry: StashedPlan) -> String {
+    /// Stash a pin-eligible one-shot plan for its paired DoGet, bound to
+    /// `owner` (the SQL it was planned from + the authorized principal);
+    /// returns the ticket handle. Expired/overflow entries are pruned here
+    /// so abandoned GetFlightInfos cannot grow the map without bound.
+    fn stash_plan(&self, owner: StashOwner, entry: StashedPlan) -> String {
         let handle = uuid::Uuid::new_v4().to_string();
         let mut stash = self.stash.lock().expect("plan stash lock");
-        stash.retain(|_, e| e.created.elapsed() < STASH_TTL);
+        stash.retain(|_, (_, e)| e.created.elapsed() < STASH_TTL);
         while stash.len() >= STASH_CAP {
             let Some(oldest) = stash
                 .iter()
-                .min_by_key(|(_, e)| e.created)
+                .min_by_key(|(_, (_, e))| e.created)
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
             stash.remove(&oldest);
         }
-        stash.insert(handle.clone(), entry);
+        stash.insert(handle.clone(), (owner, entry));
         handle
     }
 
-    /// Consume a stashed one-shot plan (`None` on miss, TTL expiry, or a
-    /// table-version mismatch — the caller re-plans against fresh state).
-    fn take_stashed(&self, handle: &str) -> Option<Arc<dyn ExecutionPlan>> {
-        let entry = self.stash.lock().expect("plan stash lock").remove(handle)?;
+    /// Consume a stashed one-shot plan. `None` on miss, TTL expiry, a
+    /// table-version mismatch — the caller re-plans against fresh state —
+    /// AND when the handle was stashed for a different SQL text or a
+    /// different principal. DoGet authorizes the ticket's SQL, so running
+    /// any other plan under that authorization would serve whatever the
+    /// handle's owner asked for. A foreign handle is answered exactly like
+    /// an unknown one (the caller's own, authorized SQL is re-planned), so
+    /// the reply never reveals that the handle exists, and the entry stays
+    /// in place for its owner's DoGet.
+    fn take_stashed(&self, handle: &str, owner: &StashOwner) -> Option<Arc<dyn ExecutionPlan>> {
+        let entry = {
+            let mut stash = self.stash.lock().expect("plan stash lock");
+            match stash.get(handle) {
+                Some((bound, _)) if bound == owner => stash.remove(handle)?.1,
+                _ => return None,
+            }
+        };
         entry.take_if_valid()
     }
 
@@ -1376,7 +1401,13 @@ impl FlightSqlService for FlightSqlServiceImpl {
         // raw-SQL ticket so DoGet always re-plans them against fresh state.
         let (schema, pinned) = self.plan_for_schema(&checked).await?;
         let statement_handle = match pinned {
-            Some(entry) => encode_plan_ticket(&self.stash_plan(entry), &checked.sql).into(),
+            Some(entry) => {
+                let owner = StashOwner {
+                    sql: checked.sql.clone(),
+                    principal,
+                };
+                encode_plan_ticket(&self.stash_plan(owner, entry), &checked.sql).into()
+            }
             None => checked.sql.into_bytes().into(),
         };
         let ticket = TicketStatementQuery { statement_handle };
@@ -1402,9 +1433,11 @@ impl FlightSqlService for FlightSqlServiceImpl {
             return Ok(Response::new(stream));
         }
         // One-shot stash hit: execute the plan GetFlightInfo already built —
-        // only after take_stashed re-validated every table's current
-        // version against the plan-time set.
-        if let Some(plan) = handle.as_deref().and_then(|h| self.take_stashed(h)) {
+        // only if it was stashed for THIS SQL and THIS principal, and after
+        // take_stashed re-validated every table's current version against
+        // the plan-time set.
+        let owner = StashOwner { sql, principal };
+        if let Some(plan) = handle.as_deref().and_then(|h| self.take_stashed(h, &owner)) {
             let timing = crate::timing::enabled();
             let t = timing.then(Instant::now);
             let plan = plancache::reset_plan(plan)
@@ -3123,6 +3156,14 @@ mod tests {
         }
     }
 
+    /// Accepts `alice` and `bob`, both with password `pw`.
+    struct TwoUsers;
+    impl BasicAuthVerifier for TwoUsers {
+        fn verify_password(&self, user: &str, password: &str) -> bool {
+            matches!(user, "alice" | "bob") && password == "pw"
+        }
+    }
+
     /// A session with `demo.allowed = [1]` and `demo.secret = [42]`
     /// (writable MemTables, column `a BIGINT`).
     fn wire_ctx(config: datafusion::execution::context::SessionConfig) -> Arc<SessionContext> {
@@ -3348,5 +3389,69 @@ mod tests {
         let info = prepared.execute().await.unwrap();
         let _ = fetch(&mut client, info).await;
         assert_eq!(table_values(&ctx, "allowed").await, vec!["1".to_string()]);
+    }
+
+    /// The statement handle inside a stashed-plan ticket for `handle`, with
+    /// `sql` as the ticket's text.
+    fn forged_ticket(handle: &str, sql: &str) -> Ticket {
+        let cmd = TicketStatementQuery {
+            statement_handle: encode_plan_ticket(handle, sql).into(),
+        };
+        Ticket {
+            ticket: cmd.as_any().encode_to_vec().into(),
+        }
+    }
+
+    fn stash_handle(info: &FlightInfo) -> (Ticket, String) {
+        let ticket = info.endpoint[0].ticket.clone().expect("ticket");
+        let any = arrow_flight::sql::Any::decode(&*ticket.ticket).unwrap();
+        let cmd: TicketStatementQuery = any.unpack().unwrap().expect("statement ticket");
+        let (handle, _sql) = decode_plan_ticket(&cmd.statement_handle).unwrap();
+        (ticket, handle.expect("a table-less SELECT is stashed"))
+    }
+
+    /// A stashed plan runs only for the SQL and the principal it was
+    /// planned for. Another caller presenting the handle — with harmless
+    /// SQL or with the owner's SQL — gets its own statement re-planned, the
+    /// owner's entry stays in place, and the owner still consumes it.
+    #[tokio::test]
+    async fn stashed_plan_tickets_are_bound_to_sql_and_principal() {
+        let ctx = wire_ctx(crate::context::session_config(Some(1)).unwrap());
+        let svc = wire_service(ctx, Some(Arc::new(TwoUsers)), None, false).await;
+        let channel = serve_in_process(svc.clone()).await;
+        let mut alice = client_as(&channel, Some("alice"));
+        let mut bob = client_as(&channel, Some("bob"));
+
+        let alice_sql = "SELECT 'alice-only' AS v";
+        let info = alice.execute(alice_sql.into(), None).await.unwrap();
+        let (alice_ticket, handle) = stash_handle(&info);
+        let stashed = || svc.stash.lock().unwrap().contains_key(&handle);
+        assert!(stashed());
+
+        // Bob, harmless SQL, Alice's handle: Bob's statement, not Alice's plan.
+        let rows = fetch_ticket(&mut bob, forged_ticket(&handle, "SELECT 'bob' AS v"))
+            .await
+            .unwrap();
+        assert_eq!(rows, vec!["bob".to_string()]);
+        assert!(stashed(), "a foreign DoGet must not consume the entry");
+
+        // Bob, Alice's exact SQL: re-planned for Bob, entry still Alice's.
+        let rows = fetch_ticket(&mut bob, forged_ticket(&handle, alice_sql))
+            .await
+            .unwrap();
+        assert_eq!(rows, vec!["alice-only".to_string()]);
+        assert!(stashed(), "the principal is part of the binding");
+
+        // Alice, her own SQL under a different text: still not her plan.
+        let rows = fetch_ticket(&mut alice, forged_ticket(&handle, "SELECT 'other' AS v"))
+            .await
+            .unwrap();
+        assert_eq!(rows, vec!["other".to_string()]);
+        assert!(stashed(), "the SQL text is part of the binding");
+
+        // The owner's own ticket consumes it.
+        let rows = fetch_ticket(&mut alice, alice_ticket).await.unwrap();
+        assert_eq!(rows, vec!["alice-only".to_string()]);
+        assert!(!stashed());
     }
 }
