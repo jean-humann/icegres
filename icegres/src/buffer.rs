@@ -5031,6 +5031,15 @@ mod tests {
 
     use crate::tail::StagedAppend;
 
+    /// The SQLSTATE a buffered statement's error reaches the client with
+    /// (through the same context wrapping the INSERT hook adds).
+    fn client_sqlstate(err: anyhow::Error) -> String {
+        match buffer_error(&err.context("buffered INSERT")) {
+            PgWireError::UserError(info) => info.code,
+            other => panic!("expected a user error, got {other:?}"),
+        }
+    }
+
     /// A tail whose staging succeeds but whose durability WAIT fails —
     /// the F2 shape (a dying disk detected at the group fsync).
     #[derive(Default)]
@@ -5273,6 +5282,8 @@ mod tests {
             .append(&ident(), None, &[batch(&sch, &[2, 3])], Some(&tail), None)
             .unwrap_err();
         assert!(err.to_string().contains("fsync wait failed"));
+        // Exact failure (nothing will commit): NOT an unknown outcome.
+        assert!(err.downcast_ref::<CommitUnknown>().is_none());
         // Exactly the acked row remains.
         let ov = st
             .overlay_with(&ident(), |_| false)
@@ -5313,6 +5324,8 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("fsync wait failed"));
+        // Exact failure (nothing will commit): NOT an unknown outcome.
+        assert!(err.downcast_ref::<CommitUnknown>().is_none());
         assert_eq!(
             upserted_val(&st, 1),
             "v10",
@@ -5406,6 +5419,11 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("died after a flush claimed"));
+        // The rows may still commit: the client must see 40003
+        // (statement_completion_unknown), never a plain XX000 it would
+        // retry into duplicates.
+        assert!(err.downcast_ref::<CommitUnknown>().is_some());
+        assert_eq!(client_sqlstate(err), "40003");
         // Drained into flushed(42), NOT removed.
         let (_batches, n, _mark) = snap3(&st);
         assert_eq!(n, 0, "pending was drained by the claiming flush");
@@ -5449,6 +5467,11 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("died after a flush claimed"));
+        // The rows may still commit: the client must see 40003
+        // (statement_completion_unknown), never a plain XX000 it would
+        // retry into duplicates.
+        assert!(err.downcast_ref::<CommitUnknown>().is_some());
+        assert_eq!(client_sqlstate(err), "40003");
         assert!(
             st.keyed_lookup(&ident(), &key_of(1)).is_none(),
             "the live map entry was drained into the generation"
