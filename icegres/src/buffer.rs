@@ -641,9 +641,10 @@ impl BufferState {
     /// removes its routed rows from the window ([`unroute_failed`]
     /// (Self::unroute_failed)) — exact failure — UNLESS a flush snapshot
     /// already claimed them (narrow window: the failure is then AMBIGUOUS,
-    /// the rows may still commit, and this WARNs loudly with the tail
-    /// sequence). During the staging window (between routing and the wait)
-    /// the rows are transiently visible to same-server union reads —
+    /// the rows may still commit, this WARNs loudly with the tail sequence,
+    /// and the statement fails with 40003 rather than XX000). During the
+    /// staging window (between routing and the wait) the rows are
+    /// transiently visible to same-server union reads —
     /// acceptable for buffered mode, whose reads are already ahead of the
     /// lake. The frame itself never replays and its sequence is never
     /// reused (tail.rs burned-sequence rule), so replay stays exact either
@@ -742,8 +743,7 @@ impl BufferState {
         if let Some(staged) = staged {
             let seq = staged.seq();
             if let Err(e) = staged.wait_durable() {
-                self.unroute_failed(ident, seq, routed);
-                return Err(e);
+                return Err(self.unroute_failed(ident, seq, routed, e));
             }
             // F4: durable — the op may now be served by tail snapshots
             // (the post-wait broadcast below the caller stays as-is).
@@ -941,8 +941,9 @@ impl BufferState {
         // failure errors the statement AND unroutes its map entry
         // (restoring whatever earlier acked entry it displaced) — exact
         // failure — unless a flush snapshot already claimed the entry
-        // (narrow window: disclosed ambiguity, WARNed loudly). The frame
-        // never replays and its sequence is never reused either way.
+        // (narrow window: disclosed ambiguity, WARNed loudly and reported
+        // as 40003). The frame never replays and its sequence is never
+        // reused either way.
         let staged = match tail {
             Some(tail) => {
                 let (kind, frame): (TailOpKind, &RecordBatch) = match &op.kind {
@@ -976,8 +977,7 @@ impl BufferState {
         if let Some(staged) = staged {
             let seq = staged.seq();
             if let Err(e) = staged.wait_durable() {
-                self.unroute_failed(ident, seq, routed);
-                return Err(e);
+                return Err(self.unroute_failed(ident, seq, routed, e));
             }
             // F4: durable — servable by tail snapshots from here on.
             self.note_durable(ident, seq);
@@ -1003,10 +1003,23 @@ impl BufferState {
     /// window, the later one's restore can resurrect the earlier one's
     /// failed entry (both clients errored; only reachable while the tail
     /// is already dying).
-    fn unroute_failed(&self, ident: &TableIdent, seq: u64, routed: RoutedStmt) {
+    ///
+    /// Returns the error the statement reports. An exact failure keeps the
+    /// wait's own error. A claimed (ambiguous) failure becomes
+    /// [`CommitUnknown`] — SQLSTATE 40003, statement_completion_unknown —
+    /// because the rows may still commit with the in-flight flush: a
+    /// generic XX000 reads as "nothing happened", and a client that
+    /// retries on it would write the rows twice.
+    fn unroute_failed(
+        &self,
+        ident: &TableIdent,
+        seq: u64,
+        routed: RoutedStmt,
+        wait_error: anyhow::Error,
+    ) -> anyhow::Error {
         let mut tables = self.tables.lock().expect("write-buffer lock poisoned");
         let Some(entry) = tables.get_mut(ident) else {
-            return;
+            return wait_error;
         };
         // Claim check first, all-or-nothing. A snapshot claims the WHOLE
         // window at once, so a statement's routed state is either fully
@@ -1046,7 +1059,14 @@ impl BufferState {
             // commit with the in-flight flush, but the wait failed — the
             // tail API never serves them; consumers get them from the
             // committed data the covering flush produces.
-            return;
+            return anyhow::Error::new(CommitUnknown {
+                message: format!(
+                    "the write-ahead tail failed to make this statement durable \
+                     ({wait_error:#}) after a flush on {ident} had already \
+                     claimed its rows: they may or may not commit with that \
+                     flush. Check the table before retrying"
+                ),
+            });
         }
         // Exact removal: pending batches out, keyed entries removed or
         // rolled back to what they displaced — and the burned seq leaves
@@ -1091,6 +1111,7 @@ impl BufferState {
              removed from the buffer window (exact failure — nothing of the \
              statement will commit; sequence {seq} is burned, never reused)"
         );
+        wait_error
     }
 
     /// Snapshot the current pending prefix AND keyed map WITHOUT removing
