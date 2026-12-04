@@ -313,7 +313,8 @@ can still have completed, so retain the normal unknown-outcome recovery rules.
 Responses reserve twice their read payload plus 2 MiB of header workspace. The
 response budget must hold at least one maximum read with that workspace. The
 wire-message ceiling remains 256 MiB, while JSON headers have a 64 KiB ceiling;
-exceptionally long term histories can therefore require operational intervention.
+exceptionally long term histories can therefore require operational intervention
+(see [Term histories and upgrades](#term-histories-and-upgrades)).
 These are transport allocation limits, not a total RSS, WAL-disk, or proposer
 recovery-memory budget. Helm's lease trio uses a 16 MiB request budget, an 8 MiB
 response budget and 1 MiB read ranges; the keeper uses the standalone defaults.
@@ -323,6 +324,41 @@ still become durable before their ACK. Disconnecting or canceling a response wai
 does not cancel started disk work or release its admission charge prematurely. A
 stuck filesystem operation can still delay shutdown; the network timeout cannot
 interrupt an fsync safely.
+
+### Term histories and upgrades
+
+Every election appends a term to the term history that votes and `Elected`
+messages carry. Proposers keep it bounded: terms that wrote nothing are
+collapsed and terms that end below the quorum-held horizon (what every voter
+has already seen covered) are pruned, so the history stays a few entries long
+however many elections a tail goes through. Bounding never changes where an
+acceptor joins: either it joins at the same point as with the full history, or
+it is refused. An acceptor whose log shares no term with the elected history and
+is not empty refuses to join (the proposer treats it as behind); re-seed it by
+stopping it, moving its data dir aside and starting it empty, and it rejoins
+from the quorum.
+
+Acceptors advertise in their vote that they understand bounded histories. A
+proposer bounds only when every acceptor that granted its vote advertises it;
+otherwise it sends the full history, as older proposers do, so a half-upgraded
+trio keeps working.
+
+- **Upgrade order: every `icekeeperd` first, then the computes**
+  (`icegres` with `--tail-quorum`, `icegresd` with `--lease-quorum`). Old
+  computes send full histories, which upgraded acceptors accept. In the other
+  order, a new compute bounds as soon as two upgraded acceptors elect it, and
+  the third, still old, acceptor cannot join that election: the tail runs on
+  two acceptors, with no failure margin, until the third is upgraded.
+- **Rolling the computes back is unsupported once the acceptors store bounded
+  histories.** An old proposer matches histories by position and refuses them.
+  Roll back the acceptors as well only after re-seeding them.
+- An acceptor refuses a vote or `Elected` message whose term history is
+  invalid (terms or start LSNs out of order) and logs that history at error
+  level.
+- An acceptor whose stored history is too large for a vote response (more than
+  the 64 KiB header can carry, from a build before bounding) bounds it at its
+  own horizon on start and logs a warning. If it still cannot vote, it logs an
+  error asking to re-seed it.
 
 
 ---
