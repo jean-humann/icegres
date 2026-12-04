@@ -1,0 +1,143 @@
+# Live-stack suites: icegres against Postgres 16 + RustFS + Lakekeeper (the
+# pinned containers of infra/compose.yaml). Heavier than the PR gate (ci.yml)
+# and never required for a merge. It runs nightly, on demand, and on pull
+# requests that change the stack plumbing itself, so that plumbing is proven
+# before it lands.
+#
+# Local equivalent (Linux, docker):
+#   export ICEGRES_STACK=compose
+#   bash icegres/tests/e2e.sh                 # brings the stack up itself
+#   (cd icegres && cargo build --release --locked --bins)
+#   bash icegres/tests/tail_durability.sh && bash icegres/tests/pinned_bound.sh
+#   bash infra/scripts/down.sh
+#
+# Third-party actions are pinned by full commit SHA (version in the comment).
+name: E2E
+
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/e2e.yml
+      - infra/compose.yaml
+      - infra/compose/**
+      - infra/scripts/up.sh
+      - infra/scripts/down.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
+  ICEGRES_STACK: compose
+
+jobs:
+  e2e:
+    # icegres/tests/e2e.sh: the pgwire / Flight SQL / write path / auth+TLS /
+    # HA control-plane suite, on the debug build it compiles itself. Its
+    # optional client legs (Python drivers, Java, .NET, Go) run when the
+    # runner has the tool and SKIP loudly otherwise.
+    name: e2e.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: icegres -> target
+          shared-key: e2e-debug
+      - name: Check the client tools the suite drives
+        run: |
+          for t in psql jq aws curl openssl; do
+            command -v "$t" >/dev/null || { echo "missing $t"; exit 1; }
+          done
+          psql --version; aws --version
+      - name: Build icegres (debug, the binary e2e.sh runs)
+        working-directory: icegres
+        run: cargo build --locked
+      - name: Start the stack
+        run: bash infra/scripts/up.sh
+      - name: Run icegres/tests/e2e.sh
+        run: bash icegres/tests/e2e.sh
+      - name: Collect the stack logs
+        if: failure()
+        run: docker compose -f infra/compose.yaml logs --no-color > icegres/.e2e/stack.log 2>&1 || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: e2e-logs
+          path: icegres/.e2e/**/*.log
+          retention-days: 14
+      - name: Stop the stack
+        if: always()
+        run: bash infra/scripts/down.sh
+
+  durability:
+    # The release-build live suites: the stack-gated cargo tests (tail_pg,
+    # freshness), the durable-tail contract (local WAL, Postgres and quorum
+    # backends, kill -9 recovery) and the pinned-snapshot memory bound.
+    name: live tests + tail durability + pinned bound
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # The stack's dev credentials (infra/README.md), as e2e.sh exports them.
+      AWS_ACCESS_KEY_ID: rustfsadmin
+      AWS_SECRET_ACCESS_KEY: rustfssecret
+      AWS_DEFAULT_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: icegres -> target
+          shared-key: e2e-release
+      - name: Build icegres (release)
+        working-directory: icegres
+        run: |
+          cargo build --release --locked --bins
+          cargo test --release --locked --no-run
+      - name: Start the stack and seed the demo tables
+        run: |
+          bash infra/scripts/up.sh
+          mkdir -p icegres/.e2e
+          icegres/target/release/icegres seed
+      - name: Stack-gated cargo tests
+        working-directory: icegres
+        env:
+          ICEGRES_TEST_PG_URL: postgresql://lakekeeper:lakekeeper@127.0.0.1:5433/icegres_test
+          ICEGRES_LIVE_TESTS: "1"
+        run: cargo test --release --locked
+      - name: Run icegres/tests/tail_durability.sh
+        run: bash icegres/tests/tail_durability.sh
+      - name: Run icegres/tests/pinned_bound.sh
+        run: bash icegres/tests/pinned_bound.sh
+      - name: Collect the stack logs
+        if: failure()
+        run: |
+          mkdir -p icegres/.e2e
+          docker compose -f infra/compose.yaml logs --no-color > icegres/.e2e/stack.log 2>&1 || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: durability-logs
+          path: icegres/.e2e/**/*.log
+          retention-days: 14
+      - name: Stop the stack
+        if: always()
+        run: bash infra/scripts/down.sh
