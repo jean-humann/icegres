@@ -390,3 +390,253 @@ impl QueryHook for SessionSetGuard {
         Self::answer(statement, client)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::prelude::SessionConfig;
+    use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+    use datafusion_postgres::hooks::set_show::SetShowHook;
+    use datafusion_postgres::pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
+    use datafusion_postgres::pgwire::api::PgWireServerHandlers;
+    use datafusion_postgres::DfSessionService;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    fn parse1(sql: &str) -> Statement {
+        Parser::parse_sql(&PostgreSqlDialect {}, sql)
+            .unwrap_or_else(|e| panic!("parse {sql:?}: {e}"))
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn driver_and_client_sets_are_admitted() {
+        for sql in [
+            // pgjdbc / DBeaver
+            "SET application_name = 'PostgreSQL JDBC Driver'",
+            "SET extra_float_digits = 3",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            "SET search_path = 'demo'",
+            // psqlODBC / Npgsql (old) / Tableau / Power BI
+            "SET DateStyle = 'ISO'",
+            "SET DATESTYLE TO ISO",
+            "SET extra_float_digits = 2",
+            "SET ssl_renegotiation_limit = 0",
+            "SET client_min_messages TO warning",
+            // psycopg / libpq-style
+            "SET client_encoding = 'UTF8'",
+            "SET client_encoding TO 'unicode'",
+            "SET NAMES 'utf8'",
+            "SET standard_conforming_strings = on",
+            "SET statement_timeout = 5000",
+            "SET statement_timeout TO '5s'",
+            "SET lock_timeout = 0",
+            "SET intervalstyle = 'postgres'",
+            "SET bytea_output = 'hex'",
+            "SET SESSION application_name = 'x'",
+            "SET LOCAL statement_timeout = 0",
+            "SET default_transaction_read_only = off",
+            "SET jit = off",
+        ] {
+            assert_eq!(refusal(&parse1(sql)), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn timezone_is_kept_per_connection() {
+        for (sql, want) in [
+            ("SET TIME ZONE 'UTC'", Some("UTC")),
+            ("SET TIME ZONE 'Europe/Paris'", Some("Europe/Paris")),
+            (
+                "SET timezone = 'America/New_York'",
+                Some("America/New_York"),
+            ),
+            ("SET TimeZone TO '+02:00'", Some("+02:00")),
+            ("SET LOCAL TIME ZONE 'UTC'", Some("UTC")),
+            ("SET timezone TO DEFAULT", None),
+        ] {
+            let Statement::Set(set) = parse1(sql) else {
+                panic!("{sql}")
+            };
+            assert_eq!(
+                classify(&set),
+                Verdict::TimeZone(want.map(str::to_string)),
+                "{sql}"
+            );
+        }
+        let refused = refusal(&parse1("SET TIME ZONE 'Not/AZone'")).expect("bad zone refused");
+        assert_eq!(refused.code, "22023");
+    }
+
+    #[test]
+    fn shared_session_sets_are_refused() {
+        for sql in [
+            "SET datafusion.execution.batch_size = 1",
+            "SET datafusion.execution.target_partitions = 1",
+            "SET datafusion.catalog.default_schema = 'secret'",
+            "SET \"datafusion\".\"sql_parser\".\"dialect\" = 'mysql'",
+            "SET datafusion.optimizer.max_passes = 0",
+            "SET datafusion.runtime.memory_limit = '1M'",
+            "SET work_mem = '64MB'",
+            "SET client_encoding = 'LATIN1'",
+            "SET standard_conforming_strings = off",
+            "SET default_transaction_read_only = on",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+            "SET ROLE admin",
+            "SET GLOBAL application_name = 'x'",
+        ] {
+            let r = refusal(&parse1(sql)).unwrap_or_else(|| panic!("{sql} admitted"));
+            assert_eq!(r.code, "0A000", "{sql}");
+        }
+        let r = refusal(&parse1("SET datafusion.execution.batch_size = 1")).unwrap();
+        assert!(r.message.contains("ICEGRES_DF_OPTS"), "{}", r.message);
+    }
+
+    #[test]
+    fn non_set_statements_are_untouched() {
+        for sql in ["SELECT 1", "SHOW datafusion.execution.batch_size", "BEGIN"] {
+            assert_eq!(refusal(&parse1(sql)), None, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn flight_set_and_reset_plans_are_refused() {
+        let ctx = SessionContext::new();
+        for sql in [
+            "SET datafusion.execution.batch_size = 1",
+            "SET timezone = 'UTC'",
+            "RESET datafusion.execution.batch_size",
+        ] {
+            let plan = ctx.state().create_logical_plan(sql).await.unwrap();
+            assert!(refuses_flight_statement(&plan).is_some(), "{sql}");
+        }
+        let plan = ctx.state().create_logical_plan("SELECT 1").await.unwrap();
+        assert!(refuses_flight_statement(&plan).is_none());
+    }
+
+    struct Factory(Arc<DfSessionService>);
+
+    impl PgWireServerHandlers for Factory {
+        fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
+            self.0.clone()
+        }
+        fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> {
+            self.0.clone()
+        }
+    }
+
+    async fn connect(port: u16) -> tokio_postgres::Client {
+        let url = format!("host=127.0.0.1 port={port} user=t dbname=t");
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(conn);
+        client
+    }
+
+    async fn show(client: &tokio_postgres::Client, sql: &str) -> String {
+        let rows = client.simple_query(sql).await.expect(sql);
+        rows.iter()
+            .find_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{sql}: no row"))
+    }
+
+    fn batch_size(ctx: &SessionContext) -> usize {
+        ctx.state().config_options().execution.batch_size
+    }
+
+    /// Two real wire connections on one shared `SessionContext`, wired like
+    /// the server (guard ahead of upstream `SetShowHook`): a refused SET on
+    /// one never reaches the other, and client SETs stay per connection.
+    #[tokio::test]
+    async fn refused_set_on_one_connection_leaves_the_other_untouched() {
+        let ctx = Arc::new(SessionContext::new_with_config(
+            SessionConfig::new().with_information_schema(true),
+        ));
+        let before = batch_size(&ctx);
+        let service = Arc::new(DfSessionService::new_with_hooks(
+            ctx.clone(),
+            vec![Arc::new(SessionSetGuard), Arc::new(SetShowHook)],
+        ));
+        let factory = Arc::new(Factory(service));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let factory = factory.clone();
+                tokio::spawn(async move {
+                    let _ =
+                        datafusion_postgres::pgwire::tokio::process_socket(socket, None, factory)
+                            .await;
+                });
+            }
+        });
+
+        let a = connect(port).await;
+        let b = connect(port).await;
+
+        // Simple protocol: refused with 0A000, nothing changes anywhere.
+        let err = a
+            .simple_query("SET datafusion.execution.batch_size = 7")
+            .await
+            .expect_err("shared-session SET must be refused");
+        assert_eq!(
+            err.code().map(|c| c.code()),
+            Some("0A000"),
+            "unexpected error: {err:?}"
+        );
+        // Extended protocol (prepare): refused too.
+        let err = a
+            .execute("SET datafusion.execution.target_partitions = 1", &[])
+            .await
+            .expect_err("extended shared-session SET must be refused");
+        assert_eq!(err.code().map(|c| c.code()), Some("0A000"), "{err:?}");
+        // SET timezone would have mapped onto the shared execution.time_zone.
+        let tz_before = ctx.state().config_options().execution.time_zone.clone();
+        a.simple_query("SET timezone = 'Europe/Paris'")
+            .await
+            .unwrap();
+        assert_eq!(ctx.state().config_options().execution.time_zone, tz_before);
+        assert_eq!(batch_size(&ctx), before);
+        // What the other client actually sees.
+        assert_eq!(
+            show(
+                &b,
+                "SELECT value FROM information_schema.df_settings \
+                 WHERE name = 'datafusion.execution.batch_size'"
+            )
+            .await,
+            before.to_string()
+        );
+
+        // Allowlisted client SETs still work and stay per connection.
+        for sql in [
+            "SET application_name = 'conn-a'",
+            "SET extra_float_digits = 3",
+            "SET DateStyle = 'ISO, MDY'",
+            "SET client_encoding = 'UTF8'",
+            "SET statement_timeout = 4321",
+            "SET TIME ZONE 'UTC'",
+        ] {
+            a.simple_query(sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+        a.execute("SET application_name = 'conn-a-ext'", &[])
+            .await
+            .expect("extended allowlisted SET");
+        assert_eq!(show(&a, "SHOW application_name").await, "conn-a-ext");
+        assert_eq!(show(&a, "SHOW statement_timeout").await, "4321ms");
+        assert_eq!(show(&a, "SHOW TIME ZONE").await, "UTC");
+        assert_eq!(show(&b, "SHOW statement_timeout").await, "0");
+        assert_ne!(show(&b, "SHOW application_name").await, "conn-a-ext");
+        // The refused SET did not poison the connection.
+        assert_eq!(show(&a, "SELECT 1").await, "1");
+    }
+}
