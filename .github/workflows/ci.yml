@@ -1,0 +1,237 @@
+# Pull-request and main-branch gate. Every job here is required to be green
+# before a merge; the heavier live-stack suites run nightly in e2e.yml.
+#
+# Local equivalents (CONTRIBUTING.md, "CI"):
+#   cd icegres && cargo fmt --all -- --check
+#   cd icegres && cargo clippy --release --locked --all-targets -- -D warnings
+#   cd icegres && cargo test --release --locked
+#   ICEGRES_HELM_REQUIRE=1 bash tests/helm.sh
+#   docker build -t icegres:local .
+#
+# Third-party actions are pinned by full commit SHA (version in the comment).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # A new push to a PR supersedes the previous run; main runs always finish so
+  # every merged commit gets a verdict and a warm cache.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - name: cargo fmt --check
+        working-directory: icegres
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy (both feature sets)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: icegres -> target
+          shared-key: clippy
+      - name: clippy (default features, managed add-on included)
+        working-directory: icegres
+        run: cargo clippy --release --locked --all-targets -- -D warnings
+      - name: clippy (open-source build, --no-default-features)
+        working-directory: icegres
+        run: cargo clippy --release --locked --all-targets --no-default-features -- -D warnings
+
+  test:
+    name: cargo test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: icegres -> target
+          shared-key: test
+      - name: Build the tests
+        working-directory: icegres
+        run: cargo test --release --locked --no-run
+      # The live tests (tail_pg, freshness) need a stack and skip themselves
+      # unless ICEGRES_TEST_PG_URL is set; e2e.yml runs them nightly.
+      - name: Run the tests
+        working-directory: icegres
+        run: cargo test --release --locked
+
+  vendored:
+    # Cargo never runs a dependency's own tests, so the vendored crates that
+    # [patch.crates-io] substitutes (icegres/vendor/<crate>/, each with its
+    # own upstream test lockfile) are tested here explicitly: they carry local
+    # fixes whose regression tests live inside them.
+    name: vendored crate tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: List the vendored crates
+        id: list
+        shell: bash
+        run: |
+          shopt -s nullglob
+          manifests=(icegres/vendor/*/Cargo.toml)
+          if [ ${#manifests[@]} -eq 0 ]; then
+            echo "No vendored crates under icegres/vendor/: nothing to test."
+          fi
+          {
+            echo 'workspaces<<EOF'
+            for m in "${manifests[@]}"; do echo "$(dirname "$m") -> target"; done
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        if: steps.list.outputs.workspaces != ''
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.list.outputs.workspaces != ''
+        with:
+          workspaces: ${{ steps.list.outputs.workspaces }}
+          shared-key: vendored
+      - name: Test each vendored crate against its own lockfile
+        if: steps.list.outputs.workspaces != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          for manifest in icegres/vendor/*/Cargo.toml; do
+            [ -f "$(dirname "$manifest")/Cargo.lock" ] \
+              || { echo "::error file=$manifest::no Cargo.lock next to $manifest: --locked needs one"; exit 1; }
+            echo "::group::cargo test $(dirname "$manifest")"
+            cargo test --release --locked --manifest-path "$manifest" --lib
+            echo "::endgroup::"
+          done
+
+  supply-chain:
+    name: cargo deny
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-deny@0.20.2
+      - name: Advisories, licenses, bans and sources (icegres/deny.toml)
+        working-directory: icegres
+        run: cargo deny --locked check
+
+  helm:
+    name: helm lint + kubeconform
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # tests/helm.sh builds its pinned helm and kubeconform from source at
+      # fixed commits and fetches the Kubernetes schemas by commit; Go only
+      # bootstraps them, and the result is cached by the script's hash.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/icegres-helm-tools
+          key: helm-tools-${{ runner.os }}-${{ hashFiles('tests/helm.sh') }}
+      - name: Lint, render against the goldens, validate the schemas
+        env:
+          ICEGRES_HELM_REQUIRE: "1"
+        run: bash tests/helm.sh
+
+  image:
+    name: docker build (no push) + SBOM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No token in .git/config: the builder stage copies .git (build.rs
+          # stamps the commit), and the layer cache is shared.
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          tags: icegres:ci
+          cache-from: type=gha,scope=image
+          cache-to: type=gha,scope=image,mode=max,ignore-error=true
+      - name: Smoke-test the binaries and the non-root user
+        run: |
+          set -euo pipefail
+          docker run --rm icegres:ci --version
+          docker run --rm --entrypoint /usr/local/bin/icegresd icegres:ci --version
+          docker run --rm --entrypoint /usr/local/bin/icekeeperd icegres:ci --version
+          user=$(docker image inspect icegres:ci --format '{{.Config.User}}')
+          [ "$user" = "10001:10001" ] || { echo "image runs as '$user', expected 10001:10001"; exit 1; }
+      # Same build, all layers from the cache: export the filesystem with the
+      # SBOM (SPDX, syft scanner pinned by digest) and max-mode provenance.
+      - name: Generate the SBOM and provenance
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          outputs: type=local,dest=${{ runner.temp }}/image-export
+          attests: |
+            type=sbom,generator=docker.io/docker/buildkit-syft-scanner:stable-1@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+            type=provenance,mode=max
+          cache-from: type=gha,scope=image
+      - name: Check the SBOM lists the Rust crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          sbom="$RUNNER_TEMP/image-export/sbom.spdx.json"
+          test -s "$sbom"
+          n=$(jq '[.packages[] | select(any((.externalRefs // [])[]; (.referenceLocator // "") | startswith("pkg:cargo/")))] | length' "$sbom")
+          echo "SBOM packages from Cargo: $n"
+          [ "$n" -gt 100 ] || { echo "SBOM lists only $n cargo packages"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/attestations"
+          cp "$sbom" "$RUNNER_TEMP/image-export/provenance.json" "$RUNNER_TEMP/attestations/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: icegres-image-attestations
+          path: ${{ runner.temp }}/attestations/
+          retention-days: 30
