@@ -33,11 +33,16 @@ const SLOW_SELECT: &str = "SELECT value % 1000003 AS k, count(*) AS c \
 /// A catalog whose table commits (`update_table`) wait `commit_delay_ms`
 /// before reaching the real catalog: the window in which a statement is
 /// past its commit point. Table loads wait `load_delay_ms` (a slow retry).
+/// While `conflicts` > 0, a commit answers a retryable conflict after its
+/// delay instead (one per unit) and makes later loads take 5 s.
 #[derive(Debug)]
 struct SlowCommits {
     inner: Arc<dyn Catalog>,
     commit_delay_ms: AtomicU64,
     load_delay_ms: AtomicU64,
+    conflicts: AtomicU64,
+    /// Every `update_table` call, conflicted or not.
+    commits: AtomicU64,
 }
 
 #[async_trait]
@@ -105,9 +110,22 @@ impl Catalog for SlowCommits {
         self.inner.register_table(table, metadata_location).await
     }
     async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
+        self.commits.fetch_add(1, Ordering::SeqCst);
         let delay = self.commit_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        let conflict = self
+            .conflicts
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if conflict {
+            self.load_delay_ms.store(5_000, Ordering::SeqCst);
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::CatalogCommitConflicts,
+                "injected commit conflict",
+            )
+            .with_retryable(true));
         }
         self.inner.update_table(commit).await
     }
@@ -162,6 +180,8 @@ impl Server {
             inner: memory.clone(),
             commit_delay_ms: AtomicU64::new(0),
             load_delay_ms: AtomicU64::new(0),
+            conflicts: AtomicU64::new(0),
+            commits: AtomicU64::new(0),
         });
         // The server's catalog stack: every write is a commit point.
         let catalog: Arc<dyn Catalog> =
@@ -987,4 +1007,57 @@ async fn an_interrupt_in_the_string_that_began_a_transaction_fails_it() {
     assert_sqlstate(&err, &SqlState::IN_FAILED_SQL_TRANSACTION);
     txn.rollback().await.unwrap();
     assert_eq!(count(&other, ns).await, 2, "rows 1 and 2 only");
+}
+
+/// The stock INSERT commits through `CommitMarkingCatalog::update_table`. A
+/// conflict there was not applied, so the commit mark ends with it and the
+/// statement is interruptible during iceberg's backoff, reload and retry;
+/// any other answer keeps the mark (the earlier commit window is honored).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conflicted_catalog_commit_does_not_shield_its_retry() {
+    let ns = "stmt_catalog_conflict";
+    let server = Server::start(ns, Some(0)).await;
+    let client = server.connect().await;
+
+    // The conflict comes back after 500 ms, past the 300 ms deadline; the
+    // retry's reload would then take 5 s.
+    server.slow.commit_delay_ms.store(500, Ordering::SeqCst);
+    server.slow.conflicts.store(1, Ordering::SeqCst);
+    client
+        .simple_query("SET statement_timeout = 300")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.simple_query(&format!("INSERT INTO {ns}.t VALUES (1, 1)")),
+    )
+    .await
+    .expect("the INSERT must end")
+    .unwrap_err();
+    assert_canceled(&err, BY_TIMEOUT);
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(450),
+        "the commit in flight was not abandoned: {took:?}"
+    );
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+    assert_eq!(
+        server.slow.commits.load(Ordering::SeqCst),
+        1,
+        "the conflicted commit was the only one sent"
+    );
+    assert_eq!(server.snapshot_id(ns).await, None, "nothing committed");
+
+    server.slow.commit_delay_ms.store(0, Ordering::SeqCst);
+    server.slow.load_delay_ms.store(0, Ordering::SeqCst);
+    client
+        .simple_query("SET statement_timeout = 0")
+        .await
+        .unwrap();
+    client
+        .simple_query(&format!("INSERT INTO {ns}.t VALUES (2, 2)"))
+        .await
+        .unwrap();
+    assert_eq!(count(&client, ns).await, 1);
 }
