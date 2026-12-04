@@ -56,6 +56,12 @@ use crate::segment::{lock_dir_exclusive, scan_frame_bytes, sync_dir, write_atomi
 /// Control-file format version (refuse anything else loudly).
 const CONTROL_FORMAT: u64 = 1;
 
+/// A stored term history above this share of the message header is bounded
+/// at load (it predates proposer-side bounding). A quarter of the header
+/// leaves room for the rest of a vote response and is far above any
+/// history a bounding proposer produces.
+const LEGACY_HISTORY_HEADER_BUDGET: usize = MAX_HEADER_BYTES / 4;
+
 /// Rotate the active segment once it reaches this many bytes, so horizon
 /// advances can delete whole covered files.
 const SEGMENT_ROTATE_BYTES: u64 = 16 << 20;
@@ -193,6 +199,24 @@ impl<C: ControlStore, W: WalStore> Acceptor<C, W> {
         // Never claim committed what we do not hold: the flush position is
         // recomputed at boot and a torn tail may have been truncated.
         state.commit_lsn = state.commit_lsn.min(wal.flush_lsn());
+        // A history stored before proposers bounded it can exceed the
+        // message header, and then this acceptor can never vote again.
+        // Bound it here, at a floor below this acceptor's own committed
+        // horizon: positions below it agree with the committed log, so the
+        // divergence point a proposer computes is never above the true one
+        // (see `TermHistory::bounded`). Only an oversized history is
+        // touched; every history a proposer sends is already bounded.
+        if state.term_history.header_bytes() > LEGACY_HISTORY_HEADER_BUDGET {
+            let floor = state.horizon_lsn.min(state.commit_lsn).min(wal.flush_lsn());
+            let before = state.term_history.0.len();
+            state.term_history = state.term_history.bounded(floor);
+            tracing::warn!(
+                before,
+                after = state.term_history.0.len(),
+                floor,
+                "bounded an oversized stored term history"
+            );
+        }
         Acceptor {
             state,
             ctrl,
@@ -2884,4 +2908,52 @@ mod tests {
         }
     }
 
+    // Persisted state from before bounding: the same control JSON shape and
+    // format still loads, and a history that overflowed the header (the
+    // cluster could not elect anymore) is bounded at the acceptor's own
+    // horizon so it votes again, with its last_log_term intact.
+    #[test]
+    fn legacy_oversized_history_loads_and_votes_again() {
+        let entries: Vec<(u64, u64)> = (1..=6000u64).map(|t| (t, (t - 1) * 1000)).collect();
+        let legacy = serde_json::json!({
+            "format": CONTROL_FORMAT,
+            "tail_id": "t",
+            "node_id": 1,
+            "term": 6000,
+            "term_history": entries,
+            "commit_lsn": 5_999_000u64,
+            "horizon_lsn": 5_000_000u64,
+        });
+        let state = PersistentState::from_json(&legacy).unwrap();
+        assert_eq!(state.term_history.0.len(), 6000);
+        assert!(512 + state.term_history.header_bytes() > MAX_HEADER_BYTES);
+        let mut wal = MemWal::new();
+        wal.log = Some((0, vec![0; 5_999_500]));
+        let mut a = Acceptor::new(state, MemControl::new(), wal);
+        // Floor = the persisted horizon 5,000,000: term 5000 (from
+        // 4,999,000) still labels it, everything older goes.
+        assert_eq!(a.state.term_history.0.first().unwrap().term, 5000);
+        assert_eq!(a.state.term_history.0.len(), 1001);
+        let resp = vote(&mut a, 6001);
+        let Message::VoteResponse {
+            granted,
+            last_log_term,
+            term_history,
+            ..
+        } = &resp
+        else {
+            panic!("vote response expected, got {resp:?}");
+        };
+        assert!(*granted);
+        assert_eq!(*last_log_term, 6000);
+        assert_fits_header("legacy vote", term_history, &resp);
+        // A history that fits is left exactly as stored.
+        let small = PersistentState {
+            term_history: th(&[(1, 0), (2, 0), (3, 10)]),
+            horizon_lsn: 10,
+            ..PersistentState::new(1)
+        };
+        let a = Acceptor::new(small.clone(), MemControl::new(), MemWal::new());
+        assert_eq!(a.state.term_history, small.term_history);
+    }
 }
