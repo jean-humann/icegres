@@ -85,11 +85,33 @@ PostgreSQL.
   `us`, `ms`, `s`, `min`, `h` and `d` units are accepted, e.g.
   `SET statement_timeout = '5s'`). `0` disables the limit for the session,
   even when the server default is set. `SET statement_timeout TO DEFAULT`
-  returns to the server default. `SHOW statement_timeout` reports the value
-  in effect. The setting is not transactional, and `SET LOCAL` is not
-  supported.
-* A simple-query string holding several statements is bounded as one unit.
-  On the extended protocol, Parse and Execute are bounded; Describe is not.
+  and `RESET statement_timeout` return to the server default.
+  `SHOW statement_timeout` reports the value in effect. The session setting
+  is not transactional: a `ROLLBACK` does not undo it.
+* **Per transaction**: `SET LOCAL statement_timeout = …` applies until the
+  transaction ends (`COMMIT` or `ROLLBACK`), then the session value applies
+  again. A plain `SET` inside the transaction replaces it. Outside a
+  transaction block it lasts to the end of its simple-query string (an
+  implicit transaction in PostgreSQL); sent alone, it has no effect.
+* `RESET ALL` and `DISCARD ALL` reset `statement_timeout` (both the session
+  and the `SET LOCAL` value), then fail with SQLSTATE `0A000`: other
+  settings, prepared statements and portals are kept. Inside a transaction
+  block they are refused before anything is reset. `RESET` is recognized
+  for `statement_timeout` and `ALL` only, sent as a statement on its own.
+
+**What one deadline covers.**
+
+* Each statement gets its own deadline, which starts when that statement
+  starts. In a simple-query string holding several statements, each
+  statement restarts the clock, and the setting is re-read for each one: a
+  `SET statement_timeout` (or `SET LOCAL`) in the string applies to the
+  statements after it. Result rows of a string are streamed to the client
+  after its last statement has started, so all of that streaming counts
+  against the last statement's deadline.
+* On the extended protocol, each Parse and each Execute gets one deadline;
+  Describe is not bounded. A portal suspended by a row limit keeps its
+  stream between Executes, and each later Execute gets a fresh deadline for
+  the rows it fetches.
 
 **Cancellation.** Each connection receives a random backend key (pid and
 secret, from the OS CSPRNG) in its BackendKeyData. A `CancelRequest` that
@@ -105,7 +127,16 @@ ignored without a reply, as PostgreSQL does.
 |---|---|
 | planning, reading, computing or writing data files (INSERT … SELECT, UPDATE, DELETE, the statements of an open transaction) | `57014`; nothing is committed. Data files already written stay unreferenced until `maintain remove-orphans`. |
 | waiting for the write-buffer flush lock | `57014`; the rows stay buffered for the next flush. |
-| sending a catalog commit (autocommit INSERT/UPDATE/DELETE, `COMMIT`, DDL) or flushing the write buffer | not interrupted: the commit finishes and its own result (success or error) is reported. |
+| sending a catalog commit (autocommit INSERT/UPDATE/DELETE, `COMMIT`, DDL) or flushing the write buffer | not interrupted: a commit, once started, runs to its end, and its own result (success or error) is reported. |
+
+The protection lasts as long as the commit itself, not the rest of the
+statement. A statement that flushed the write buffer first (a fence before
+`COPY`, DDL, `UPDATE` or `DELETE`) keeps its deadline once the flush is
+durable; the flushed rows stay committed. A commit the catalog refuses (a
+`409` conflict, another definite `4xx`) was not applied, so the statement
+is interruptible again, including the reload and retry after a conflict. A
+commit whose outcome is unknown (a lost response) keeps running until it is
+reconciled.
 
 A `COMMIT` interrupted before its catalog commit is sent discards the
 transaction (nothing is applied) and reports `57014`. `COPY … FROM STDIN` is
