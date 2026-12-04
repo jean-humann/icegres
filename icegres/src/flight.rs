@@ -1088,6 +1088,47 @@ impl FlightSqlServiceImpl {
         check_read_with(&self.authorizer, principal, ident)
     }
 
+    /// Metadata discovery (GetCatalogs / GetDbSchemas / GetTables): the
+    /// schemas of the served catalog and, in each, the tables the caller may
+    /// list, both sorted. With an authorizer a table is listed only when the
+    /// same ReadData decision a `SELECT` gets allows it, and a schema only
+    /// when it holds such a table — so the metadata RPCs never reveal a
+    /// name, or a table's columns, that a query would be refused on. Without
+    /// an authorizer (open mode) everything is listed, as before.
+    fn discoverable(&self, principal: &Option<String>) -> Vec<(String, Vec<String>)> {
+        let Some(catalog) = self.ctx.catalog(CATALOG_NAME) else {
+            return Vec::new();
+        };
+        let mut schema_names = catalog.schema_names();
+        schema_names.sort();
+        let mut out = Vec::with_capacity(schema_names.len());
+        for schema_name in schema_names {
+            let Some(schema) = catalog.schema(&schema_name) else {
+                continue;
+            };
+            let mut tables = schema.table_names();
+            if let Some(authorizer) = &self.authorizer {
+                let user = principal.as_deref().unwrap_or("");
+                tables.retain(|table| {
+                    let target = TableRef {
+                        namespace: schema_name.clone(),
+                        table: table.clone(),
+                    };
+                    matches!(
+                        authorizer.check(user, AuthzAction::ReadData, &target),
+                        authz::Decision::Allow
+                    )
+                });
+                if tables.is_empty() {
+                    continue;
+                }
+            }
+            tables.sort();
+            out.push((schema_name, tables));
+        }
+        out
+    }
+
     /// Gate a bulk-ingest append (which carries no SQL statement) as a write on
     /// the target table.
     fn check_write(
@@ -2120,9 +2161,12 @@ impl FlightSqlService for FlightSqlServiceImpl {
         let budget = arrival;
         let response = budget
             .run(async {
-                self.authorize(&request).await?;
+                let principal = self.authorize(&request).await?;
                 let mut builder = GetCatalogsBuilder::new();
-                builder.append(CATALOG_NAME);
+                // Under ReBAC a caller who may read nothing sees no catalog.
+                if self.authorizer.is_none() || !self.discoverable(&principal).is_empty() {
+                    builder.append(CATALOG_NAME);
+                }
                 let batch = builder
                     .build()
                     .map_err(|e| Status::internal(format!("catalogs batch failed: {e}")))?;
@@ -2166,18 +2210,14 @@ impl FlightSqlService for FlightSqlServiceImpl {
         let budget = arrival;
         let response = budget
             .run(async {
-                self.authorize(&request).await?;
+                let principal = self.authorize(&request).await?;
                 let mut builder = GetDbSchemasBuilder::new(
                     query.catalog.clone(),
                     query.db_schema_filter_pattern.clone(),
                 );
                 if query.catalog.as_deref().is_none_or(|c| c == CATALOG_NAME) {
-                    if let Some(catalog) = self.ctx.catalog(CATALOG_NAME) {
-                        let mut names = catalog.schema_names();
-                        names.sort();
-                        for name in names {
-                            builder.append(CATALOG_NAME, name);
-                        }
+                    for (name, _tables) in self.discoverable(&principal) {
+                        builder.append(CATALOG_NAME, name);
                     }
                 }
                 let batch = builder
@@ -2230,10 +2270,11 @@ impl FlightSqlService for FlightSqlServiceImpl {
         let budget = arrival;
         let response = budget
             .run(async {
-                self.authorize(&request).await?;
+                let principal = self.authorize(&request).await?;
                 // The builder applies catalog/table-type filters itself; the schema
                 // pattern is applied here (we enumerate schemas), the table pattern
-                // by the builder at build() time.
+                // by the builder at build() time. Only discoverable tables are
+                // enumerated, so include_schema never reads a hidden table.
                 let mut builder = GetTablesBuilder::new(
                     query.catalog.clone(),
                     query.db_schema_filter_pattern.clone(),
@@ -2245,9 +2286,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
                     || query.table_types.iter().any(|t| t == TABLE_TYPE);
                 if type_ok && query.catalog.as_deref().is_none_or(|c| c == CATALOG_NAME) {
                     if let Some(catalog) = self.ctx.catalog(CATALOG_NAME) {
-                        let mut schema_names = catalog.schema_names();
-                        schema_names.sort();
-                        for schema_name in schema_names {
+                        for (schema_name, table_names) in self.discoverable(&principal) {
                             if let Some(pat) = &query.db_schema_filter_pattern {
                                 if !like_match(pat, &schema_name) {
                                     continue;
@@ -2256,8 +2295,6 @@ impl FlightSqlService for FlightSqlServiceImpl {
                             let Some(schema) = catalog.schema(&schema_name) else {
                                 continue;
                             };
-                            let mut table_names = schema.table_names();
-                            table_names.sort();
                             for table_name in table_names {
                                 if let Some(pat) = &query.table_name_filter_pattern {
                                     if !like_match(pat, &table_name) {
@@ -4136,6 +4173,146 @@ mod tests {
         let rows = fetch_ticket(&mut alice, alice_ticket).await.unwrap();
         assert_eq!(rows, vec!["alice-only".to_string()]);
         assert!(!stashed());
+    }
+
+    /// Every batch behind `info`.
+    async fn fetch_batches(
+        client: &mut FlightSqlServiceClient<Channel>,
+        info: FlightInfo,
+    ) -> Vec<RecordBatch> {
+        let mut out = Vec::new();
+        for endpoint in info.endpoint {
+            let ticket = endpoint.ticket.expect("endpoint ticket");
+            let batches: Vec<RecordBatch> = client
+                .do_get(ticket)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            out.extend(batches);
+        }
+        out
+    }
+
+    /// Column `name` of every row, as text.
+    fn text_column(batches: &[RecordBatch], name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for batch in batches {
+            let col = batch.column_by_name(name).expect("column");
+            let col = arrow::compute::cast(col, &arrow::datatypes::DataType::Utf8).unwrap();
+            let col = col
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .unwrap();
+            out.extend((0..col.len()).map(|i| col.value(i).to_string()));
+        }
+        out
+    }
+
+    /// What GetCatalogs, GetDbSchemas and GetTables (with table schemas)
+    /// list for `client`: (catalogs, schemas, "schema.table" names, the
+    /// decoded table schemas).
+    async fn discovery(
+        client: &mut FlightSqlServiceClient<Channel>,
+    ) -> (Vec<String>, Vec<String>, Vec<String>, Vec<Schema>) {
+        let info = client.get_catalogs().await.unwrap();
+        let catalogs = text_column(&fetch_batches(client, info).await, "catalog_name");
+        let info = client
+            .get_db_schemas(CommandGetDbSchemas {
+                catalog: None,
+                db_schema_filter_pattern: None,
+            })
+            .await
+            .unwrap();
+        let schemas = text_column(&fetch_batches(client, info).await, "db_schema_name");
+        let info = client
+            .get_tables(CommandGetTables {
+                catalog: None,
+                db_schema_filter_pattern: None,
+                table_name_filter_pattern: None,
+                table_types: Vec::new(),
+                include_schema: true,
+            })
+            .await
+            .unwrap();
+        let batches = fetch_batches(client, info).await;
+        let tables = text_column(&batches, "db_schema_name")
+            .into_iter()
+            .zip(text_column(&batches, "table_name"))
+            .map(|(s, t)| format!("{s}.{t}"))
+            .collect();
+        let mut table_schemas = Vec::new();
+        for batch in &batches {
+            let col = batch
+                .column_by_name("table_schema")
+                .expect("include_schema column")
+                .as_any()
+                .downcast_ref::<arrow::array::BinaryArray>()
+                .expect("binary table_schema");
+            for i in 0..col.len() {
+                table_schemas
+                    .push(arrow::ipc::convert::try_schema_from_ipc_buffer(col.value(i)).unwrap());
+            }
+        }
+        (catalogs, schemas, tables, table_schemas)
+    }
+
+    /// Flight metadata goes through the read authorizer: a principal with a
+    /// read grant on one table lists that table, its schema and its catalog,
+    /// and nothing else — not the denied table next to it, not a schema
+    /// holding only denied tables, not information_schema. Open mode (no
+    /// authorizer) still lists everything.
+    #[tokio::test]
+    async fn flight_metadata_lists_only_what_the_caller_may_read() {
+        use datafusion::catalog::{MemTable, MemorySchemaProvider};
+        let ctx = wire_ctx(crate::context::session_config(Some(1)).unwrap());
+        // A second schema whose only table is denied.
+        let hidden_schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(
+            "h",
+            arrow::datatypes::DataType::Utf8,
+            true,
+        )]));
+        ctx.catalog(CATALOG_NAME)
+            .unwrap()
+            .register_schema("hidden", Arc::new(MemorySchemaProvider::new()))
+            .unwrap();
+        ctx.register_table(
+            datafusion::common::TableReference::partial("hidden", "t"),
+            Arc::new(MemTable::try_new(hidden_schema, vec![vec![]]).unwrap()),
+        )
+        .unwrap();
+
+        let svc = wire_service(
+            ctx.clone(),
+            Some(Arc::new(TwoUsers)),
+            Some(Arc::new(ReadAllowedOnly)),
+            false,
+        )
+        .await;
+        let channel = serve_in_process(svc).await;
+        let mut alice = client_as(&channel, Some("alice"));
+        let (catalogs, schemas, tables, table_schemas) = discovery(&mut alice).await;
+        assert_eq!(catalogs, vec![CATALOG_NAME.to_string()]);
+        assert_eq!(schemas, vec!["demo".to_string()]);
+        assert_eq!(tables, vec!["demo.allowed".to_string()]);
+        assert_eq!(table_schemas.len(), 1);
+        let fields: Vec<&str> = table_schemas[0]
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(fields, vec!["a"]);
+
+        // Open mode: no authorizer, nothing filtered.
+        let svc = wire_service(ctx, None, None, false).await;
+        let channel = serve_in_process(svc).await;
+        let mut anyone = client_as(&channel, None);
+        let (catalogs, schemas, tables, _) = discovery(&mut anyone).await;
+        assert_eq!(catalogs, vec![CATALOG_NAME.to_string()]);
+        assert!(schemas.contains(&"hidden".to_string()), "{schemas:?}");
+        assert!(tables.contains(&"demo.secret".to_string()), "{tables:?}");
+        assert!(tables.contains(&"hidden.t".to_string()), "{tables:?}");
     }
 }
 
