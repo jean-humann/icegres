@@ -535,7 +535,11 @@ struct Running {
 }
 
 impl Running {
+    /// pid 0 = a connection without a backend key: nothing to register.
     fn attach(pid: i32, ctl: &Arc<StatementCtl>) -> Self {
+        if pid == 0 {
+            return Self { entry: None };
+        }
         let entry = registry()
             .lock()
             .expect("backend key registry poisoned")
@@ -1164,10 +1168,21 @@ mod tests {
         begin_statement(Some(Duration::from_millis(1)));
     }
 
+    /// `run`, failing the test instead of hanging when the statement is
+    /// never interrupted.
+    async fn bounded<F: Future>(fut: F) -> Result<F::Output, Interrupt> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run(0, Some(Duration::from_millis(20)), fut),
+        )
+        .await
+        .expect("the statement was never interrupted")
+    }
+
     #[tokio::test]
     async fn a_commit_scope_that_ends_unapplied_is_interruptible_again() {
         let started = std::time::Instant::now();
-        let res = run(0, Some(Duration::from_millis(20)), async {
+        let res = bounded(async {
             {
                 let _commit = commit_scope();
                 // The deadline expires inside the commit: no interruption.
@@ -1190,7 +1205,7 @@ mod tests {
         // An inner scope (a commit inside a buffer flush) restores the outer
         // mark; the outer one, once dropped, ends it.
         let (inner_done_tx, inner_done_rx) = tokio::sync::oneshot::channel::<()>();
-        let res = run(0, Some(Duration::from_millis(20)), async move {
+        let res = bounded(async move {
             let outer = commit_scope();
             commit_scope().keep();
             drop(commit_scope());
@@ -1221,12 +1236,16 @@ mod tests {
         // A statement left marked by a committed write: the next one is
         // bounded again, with the deadline it read.
         let started = std::time::Instant::now();
-        let res = run(0, None, async {
-            enter_commit();
-            begin_statement(Some(Duration::from_millis(30)));
-            std::future::pending::<()>().await
-        })
-        .await;
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(0, None, async {
+                enter_commit();
+                begin_statement(Some(Duration::from_millis(30)));
+                std::future::pending::<()>().await
+            }),
+        )
+        .await
+        .expect("the statement was never interrupted");
         assert_eq!(res, Err(Interrupt::Timeout));
         assert!(started.elapsed() < Duration::from_secs(2));
         // ... and a deadline that expired inside the earlier commit does not
